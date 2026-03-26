@@ -196,6 +196,17 @@ func HandleSubresource(w http.ResponseWriter, r *http.Request, stores map[string
 		writeStatusError(w, http.StatusNotImplemented, "NotImplemented",
 			"pod logs require kubelet proxy (handled by JS layer in production)")
 
+	case "pods/exec", "pods/attach":
+		// Handled by JS layer (worker.mjs) via VPC Service binding WebSocket proxy.
+		// In production, worker.mjs intercepts these requests before they reach Go WASM.
+		// Full support requires:
+		//   1. Workers WebSocket upgrade for the client (kubectl) connection
+		//   2. VPC Service binding WebSocket upgrade for the kubelet connection
+		//   3. Bidirectional stream bridging between client and kubelet WebSockets
+		// This fallback is hit when the JS layer is bypassed (e.g. integration tests).
+		writeStatusError(w, http.StatusNotImplemented, "NotImplemented",
+			fmt.Sprintf("%s requires WebSocket proxy (handled by JS layer in production)", subresource))
+
 	default:
 		writeStatusError(w, http.StatusNotFound, "NotFound", "the server does not support the subresource \""+subresource+"\" for resource \""+resource+"\"")
 	}

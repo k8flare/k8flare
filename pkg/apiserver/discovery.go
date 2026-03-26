@@ -110,6 +110,20 @@ func DefaultResources() []APIResource {
 			Verbs:        []string{"get"},
 		},
 		{
+			Name:         "pods/exec",
+			SingularName: "",
+			Namespaced:   true,
+			Kind:         "Pod",
+			Verbs:        []string{"create", "get"},
+		},
+		{
+			Name:         "pods/attach",
+			SingularName: "",
+			Namespaced:   true,
+			Kind:         "Pod",
+			Verbs:        []string{"create", "get"},
+		},
+		{
 			Name:         "nodes",
 			SingularName: "node",
 			Namespaced:   false,

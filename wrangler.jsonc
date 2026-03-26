@@ -16,6 +16,12 @@
   },
   // K3S_TOKEN is set via: npx wrangler secret put K3S_TOKEN < .secrets/token
   // For local dev, wrangler dev reads from .dev.vars file
+  "vpc_services": [
+    {
+      "binding": "KUBELET_VPC",
+      "service_id": "019d27dc-a3f5-7b20-945a-787ffa48120c"
+    }
+  ],
   "migrations": [
     {
       "tag": "v1",

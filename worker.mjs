@@ -263,8 +263,9 @@ async function handleKubeletProxy(req, env, url) {
             break;
         case "exec":
         case "attach":
+            return handleExecAttach(req, env, url, namespace, podName, container, subresource);
         case "portforward":
-            // These need WebSocket upgrade — return not implemented for now
+            // portforward requires a distinct multiplexing protocol not yet implemented.
             return new Response(JSON.stringify({
                 kind: "Status", apiVersion: "v1", status: "Failure",
                 message: `${subresource} is not yet supported`,
@@ -275,10 +276,13 @@ async function handleKubeletProxy(req, env, url) {
     // Proxy via VPC Service binding if available
     if (env.KUBELET_VPC) {
         try {
+            // Strip auth headers — kubelet uses its own auth, not the API token
+            const proxyHeaders = new Headers();
+            proxyHeaders.set("Accept", req.headers.get("Accept") || "*/*");
             const kubeletResp = await env.KUBELET_VPC.fetch(
-                new Request(`https://${nodeName}:10250${kubeletPath}`, {
+                new Request(`http://${nodeName}:10255${kubeletPath}`, {
                     method: req.method,
-                    headers: req.headers,
+                    headers: proxyHeaders,
                 })
             );
             return kubeletResp;
@@ -297,6 +301,145 @@ async function handleKubeletProxy(req, env, url) {
         message: "kubelet proxy not available (KUBELET_VPC binding not configured)",
         code: 501
     }), { status: 501, headers: { "Content-Type": "application/json" } });
+}
+
+/**
+ * Handle kubectl exec/attach via WebSocket upgrade.
+ *
+ * Protocol overview (Kubernetes v5 WebSocket subprotocol):
+ *   - kubectl sends Upgrade: websocket with Sec-WebSocket-Protocol: v4.channel.k8s.io
+ *   - Each WebSocket message is prefixed with a single-byte channel identifier:
+ *     0 = stdin, 1 = stdout, 2 = stderr, 3 = error, 255 = resize
+ *   - The server upgrades and bridges bidirectional streams to the kubelet.
+ *
+ * Cloudflare Workers limitations:
+ *   - Workers can accept a client WebSocket upgrade via WebSocketPair.
+ *   - VPC Service binding fetch() can request a WebSocket upgrade to kubelet.
+ *   - If VPC Service binding does not support WebSocket upgrade, the proxy
+ *     returns 501 with a descriptive message.
+ */
+async function handleExecAttach(req, env, url, namespace, podName, container, subresource) {
+    // Verify that the client is requesting a WebSocket upgrade.
+    const upgradeHeader = req.headers.get("Upgrade") || "";
+    if (upgradeHeader.toLowerCase() !== "websocket") {
+        return new Response(JSON.stringify({
+            kind: "Status", apiVersion: "v1", status: "Failure",
+            message: `${subresource} requires a WebSocket upgrade (Upgrade: websocket header missing)`,
+            code: 400
+        }), { status: 400, headers: { "Content-Type": "application/json" } });
+    }
+
+    if (!env.KUBELET_VPC) {
+        return new Response(JSON.stringify({
+            kind: "Status", apiVersion: "v1", status: "Failure",
+            message: "kubelet proxy not available (KUBELET_VPC binding not configured)",
+            code: 501
+        }), { status: 501, headers: { "Content-Type": "application/json" } });
+    }
+
+    // Build kubelet URL for exec/attach.
+    // Kubelet endpoint: /exec/{namespace}/{pod}/{container}?command=...&stdin=...&stdout=...&stderr=...&tty=...
+    const kubeletParams = new URLSearchParams();
+    for (const [k, v] of url.searchParams) {
+        if (k !== "container") kubeletParams.append(k, v);
+    }
+    const kubeletPath = `/${subresource}/${namespace}/${podName}/${container}?${kubeletParams.toString()}`;
+
+    // Extract subprotocol requested by kubectl (e.g. "v4.channel.k8s.io").
+    const clientSubprotocol = req.headers.get("Sec-WebSocket-Protocol") || "";
+
+    // Get the node name from the pod to target the correct kubelet.
+    const token = env.K3S_TOKEN || "k3s-on-cloudflare-token";
+    const podResp = await goWorker.fetch(new Request(
+        `http://internal/api/v1/namespaces/${namespace}/pods/${podName}`,
+        { headers: { "Authorization": `Bearer ${token}` } }
+    ), env);
+
+    if (!podResp.ok) {
+        return podResp;
+    }
+
+    const pod = await podResp.json();
+    const nodeName = pod.spec?.nodeName;
+    if (!nodeName) {
+        return new Response(JSON.stringify({
+            kind: "Status", apiVersion: "v1", status: "Failure",
+            message: `pod ${podName} is not assigned to a node`,
+            code: 400
+        }), { status: 400, headers: { "Content-Type": "application/json" } });
+    }
+
+    // Attempt WebSocket upgrade to kubelet via VPC Service binding.
+    let kubeletResp;
+    try {
+        const kubeletWsHeaders = new Headers();
+        kubeletWsHeaders.set("Upgrade", "websocket");
+        if (clientSubprotocol) {
+            kubeletWsHeaders.set("Sec-WebSocket-Protocol", clientSubprotocol);
+        }
+
+        kubeletResp = await env.KUBELET_VPC.fetch(
+            new Request(`http://${nodeName}:10255${kubeletPath}`, {
+                headers: kubeletWsHeaders,
+            })
+        );
+    } catch (err) {
+        return new Response(JSON.stringify({
+            kind: "Status", apiVersion: "v1", status: "Failure",
+            message: `failed to connect to kubelet for ${subresource}: ${err.message}`,
+            code: 502
+        }), { status: 502, headers: { "Content-Type": "application/json" } });
+    }
+
+    const kubeletWs = kubeletResp.webSocket;
+    if (!kubeletWs) {
+        // VPC Service binding did not return a WebSocket — not supported.
+        return new Response(JSON.stringify({
+            kind: "Status", apiVersion: "v1", status: "Failure",
+            message: `${subresource} WebSocket proxy failed: kubelet did not upgrade to WebSocket (VPC Service binding may not support WebSocket passthrough)`,
+            code: 501
+        }), { status: 501, headers: { "Content-Type": "application/json" } });
+    }
+
+    kubeletWs.accept();
+
+    // Create a WebSocketPair for the client (kubectl) side.
+    const [clientWs, serverWs] = Object.values(new WebSocketPair());
+
+    // Bridge: forward messages from kubectl -> kubelet
+    serverWs.accept();
+    serverWs.addEventListener("message", (event) => {
+        try {
+            kubeletWs.send(event.data);
+        } catch (_) {
+            // kubelet side closed
+        }
+    });
+    serverWs.addEventListener("close", (event) => {
+        try { kubeletWs.close(event.code, event.reason); } catch (_) {}
+    });
+    serverWs.addEventListener("error", () => {
+        try { kubeletWs.close(1011, "client error"); } catch (_) {}
+    });
+
+    // Bridge: forward messages from kubelet -> kubectl
+    kubeletWs.addEventListener("message", (event) => {
+        try {
+            serverWs.send(event.data);
+        } catch (_) {
+            // client side closed
+        }
+    });
+    kubeletWs.addEventListener("close", (event) => {
+        try { serverWs.close(event.code, event.reason); } catch (_) {}
+    });
+    kubeletWs.addEventListener("error", () => {
+        try { serverWs.close(1011, "kubelet error"); } catch (_) {}
+    });
+
+    // Return the WebSocket upgrade response to the client.
+    const responseHeaders = { status: 101, webSocket: clientWs };
+    return new Response(null, responseHeaders);
 }
 
 export default {
