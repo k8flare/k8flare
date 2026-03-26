@@ -813,9 +813,78 @@ export class KineStore {
 
   async alarm() {
     this.initialize();
+    this.allocatePodCIDRs();
     this.scheduleUnboundPods();
     // Re-schedule next alarm
     this.ctx.storage.setAlarm(Date.now() + 5000);
+  }
+
+  /**
+   * Allocate PodCIDRs to nodes that don't have one.
+   * Each node gets a /24 subnet from 10.42.0.0/16.
+   * The subnet index is persisted in a counter key so allocations are stable.
+   */
+  allocatePodCIDRs() {
+    const nodePrefix = "/registry/nodes/";
+    const nodeQuery = LIST_SQL("AND mkv.name > ?4");
+    const nodeRows = this.sql.exec(nodeQuery, nodePrefix, prefixEnd(nodePrefix), 0, "").toArray();
+
+    for (const row of nodeRows) {
+      if (row.deleted === 1) continue;
+      try {
+        const value = row.value;
+        if (!value) continue;
+        const raw = typeof value === "string"
+          ? atob(value)
+          : new TextDecoder().decode(new Uint8Array(value));
+        const node = JSON.parse(raw);
+
+        // Skip if already has PodCIDR
+        if (node.spec && node.spec.podCIDR && node.spec.podCIDR !== "") continue;
+
+        // Allocate a /24 from 10.42.0.0/16
+        const subnetIndex = this.nextPodCIDRIndex();
+        if (subnetIndex > 255) {
+          console.error("PodCIDR allocation exhausted (max 256 nodes)");
+          continue;
+        }
+
+        if (!node.spec) node.spec = {};
+        node.spec.podCIDR = `10.42.${subnetIndex}.0/24`;
+        node.spec.podCIDRs = [`10.42.${subnetIndex}.0/24`];
+
+        const updatedJson = JSON.stringify(node);
+        const encodedValue = new TextEncoder().encode(updatedJson).buffer;
+        const key = row.thename;
+
+        this.sql.exec(INSERT_SQL, key, 0, 0, row.create_revision, row.theid, 0, encodedValue, value);
+        const newId = this.sql.exec("SELECT last_insert_rowid() AS id").one().id;
+        this.broadcastEvent(key, newId);
+        console.log(`Allocated PodCIDR 10.42.${subnetIndex}.0/24 to ${node.metadata?.name}`);
+      } catch (e) {
+        console.error("PodCIDR allocation error:", e);
+      }
+    }
+  }
+
+  nextPodCIDRIndex() {
+    const counterKey = "/registry/_internal/podcidr-counter";
+    const q = GET_SQL(false);
+    const rows = this.sql.exec(q, counterKey).toArray();
+    let index = 0;
+    if (rows.length > 0 && !rows[0].deleted) {
+      const raw = rows[0].value;
+      const val = typeof raw === "string" ? atob(raw) : new TextDecoder().decode(new Uint8Array(raw));
+      index = parseInt(val) || 0;
+    }
+    const next = index + 1;
+    const nextVal = new TextEncoder().encode(String(next)).buffer;
+    if (rows.length > 0 && !rows[0].deleted) {
+      this.sql.exec(INSERT_SQL, counterKey, 0, 0, rows[0].create_revision, rows[0].theid, 0, nextVal, rows[0].value);
+    } else {
+      this.sql.exec(INSERT_SQL, counterKey, 1, 0, 0, 0, 0, nextVal, null);
+    }
+    return index;
   }
 
   scheduleUnboundPods() {
