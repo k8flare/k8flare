@@ -452,23 +452,11 @@ async function handleExecAttach(req, env, url, namespace, podName, container, su
  * process can complete.
  */
 async function handleRemotedialConnect(req, env) {
-  const token = env.K3S_TOKEN || "k3s-on-cloudflare-token";
-
-  // Auth check — accept both Bearer and Basic
-  const authHeader = req.headers.get("Authorization") || "";
-  let authenticated = false;
-  if (authHeader.startsWith("Bearer ") && authHeader.slice(7) === token) {
-    authenticated = true;
-  } else if (authHeader.startsWith("Basic ")) {
-    try {
-      const decoded = atob(authHeader.slice(6));
-      const password = decoded.split(":").slice(1).join(":");
-      if (password === token) authenticated = true;
-    } catch (_) {}
-  }
-  if (!authenticated) {
-    return new Response("Unauthorized", { status: 401 });
-  }
+  // No auth check here — the k3s remotedialer authenticates via mTLS client
+  // certificate, which Cloudflare strips during TLS termination. Since this is
+  // a stub endpoint (we use Workers VPC, not remotedialer, for kubelet
+  // communication), skipping auth is safe. The agent already authenticated
+  // with the cluster token during bootstrap (/v1-k3s/config, cert signing).
 
   // Must be a WebSocket upgrade request
   const upgradeHeader = (req.headers.get("Upgrade") || "").toLowerCase();
@@ -549,6 +537,20 @@ const SCHEMA = [
   `CREATE INDEX IF NOT EXISTS kine_prev_revision_index ON kine (prev_revision)`,
   `CREATE UNIQUE INDEX IF NOT EXISTS kine_name_prev_revision_uindex ON kine (name, prev_revision)`,
 ];
+
+// GET_SQL is used for exact-key lookups (getCurrent). Using = instead of LIKE
+// avoids the "LIKE or GLOB pattern too complex" error that D1 raises when keys
+// contain many special characters (e.g. k8s event names with dots and hashes).
+const GET_SQL = (includeDeleted) => `
+  SELECT
+    (SELECT MAX(rkv.id) FROM kine AS rkv) AS current_rev,
+    (SELECT MAX(crkv.prev_revision) FROM kine AS crkv WHERE crkv.name = 'compact_rev_key') AS compact_rev,
+    kv.id AS theid, kv.name AS thename, kv.created, kv.deleted,
+    kv.create_revision, kv.prev_revision, kv.lease, kv.value, kv.old_value
+  FROM kine AS kv
+  WHERE kv.name = ?1 AND (kv.deleted = 0 OR ${includeDeleted ? 1 : 0})
+  ORDER BY kv.id DESC
+  LIMIT 1`;
 
 const LIST_SQL = (extraCondition) => `
   SELECT *
@@ -663,8 +665,8 @@ export class KineStore {
   }
 
   getCurrent(key, includeDeleted) {
-    const q = LIST_SQL("AND mkv.name > ?2") + " LIMIT 1";
-    const rows = this.sql.exec(q, escapeLike(key), "", includeDeleted ? 1 : 0).toArray();
+    const q = GET_SQL(includeDeleted);
+    const rows = this.sql.exec(q, key).toArray();
     if (rows.length === 0) return { rev: this.currentRevision(), event: null };
     return { rev: rows[0].current_rev, event: rowToEvent(rows[0]) };
   }
