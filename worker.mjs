@@ -552,6 +552,9 @@ const GET_SQL = (includeDeleted) => `
   ORDER BY kv.id DESC
   LIMIT 1`;
 
+// LIST_SQL uses range queries (>= and <) instead of LIKE to avoid D1's
+// "LIKE or GLOB pattern too complex" error. ?1 = prefix, ?2 = prefixEnd
+// (prefix with last char incremented). ?3 = includeDeleted (0 or 1).
 const LIST_SQL = (extraCondition) => `
   SELECT *
   FROM (
@@ -564,16 +567,19 @@ const LIST_SQL = (extraCondition) => `
     JOIN (
       SELECT MAX(mkv.id) AS id
       FROM kine AS mkv
-      WHERE mkv.name LIKE ?1 ESCAPE '\\' ${extraCondition}
+      WHERE mkv.name >= ?1 AND mkv.name < ?2 ${extraCondition}
       GROUP BY mkv.name
     ) AS maxkv ON maxkv.id = kv.id
-    WHERE kv.deleted = 0 OR ?
+    WHERE kv.deleted = 0 OR ?3
   ) AS lkv
   ORDER BY lkv.thename ASC`;
 
 const INSERT_SQL = `INSERT INTO kine(name, created, deleted, create_revision, prev_revision, lease, value, old_value)
   VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)`;
 
+// AFTER_SQL retrieves all events after a given revision. No LIKE needed —
+// prefix filtering is done in JS (broadcastEvent, handleWebSocket) to avoid
+// D1's "LIKE or GLOB pattern too complex" error.
 const AFTER_SQL = `
   SELECT
     (SELECT MAX(rkv.id) FROM kine AS rkv) AS current_rev,
@@ -581,7 +587,7 @@ const AFTER_SQL = `
     kv.id AS theid, kv.name AS thename, kv.created, kv.deleted,
     kv.create_revision, kv.prev_revision, kv.lease, kv.value, kv.old_value
   FROM kine AS kv
-  WHERE kv.name LIKE ?1 ESCAPE '\\' AND kv.id > ?2
+  WHERE kv.id > ?1
   ORDER BY kv.id ASC`;
 
 /**
@@ -590,6 +596,17 @@ const AFTER_SQL = `
  */
 function escapeLike(str) {
   return str.replace(/[\\%_]/g, (ch) => "\\" + ch);
+}
+
+/**
+ * Compute the exclusive upper bound for a prefix range query.
+ * For "/registry/pods/", returns "/registry/pods0" (0x30 = '/' + 1).
+ * This allows replacing LIKE 'prefix%' with name >= prefix AND name < prefixEnd.
+ */
+function prefixEnd(prefix) {
+  if (prefix.length === 0) return "\xff";
+  const last = prefix.charCodeAt(prefix.length - 1);
+  return prefix.slice(0, -1) + String.fromCharCode(last + 1);
 }
 
 function rowToEvent(row) {
@@ -746,13 +763,13 @@ export class KineStore {
 
   handleList(prefix, limit, revision) {
     let rows;
-    const likePattern = escapeLike(prefix) + "%";
+    const end = prefixEnd(prefix);
     if (revision === 0) {
-      const q = LIST_SQL("AND mkv.name > ?2") + (limit > 0 ? ` LIMIT ${limit}` : "");
-      rows = this.sql.exec(q, likePattern, "", 0).toArray();
+      const q = LIST_SQL("AND mkv.name > ?4") + (limit > 0 ? ` LIMIT ${limit}` : "");
+      rows = this.sql.exec(q, prefix, end, 0, "").toArray();
     } else {
-      const q = LIST_SQL("AND mkv.id <= ?2") + (limit > 0 ? ` LIMIT ${limit}` : "");
-      rows = this.sql.exec(q, likePattern, revision, 0).toArray();
+      const q = LIST_SQL("AND mkv.id <= ?4") + (limit > 0 ? ` LIMIT ${limit}` : "");
+      rows = this.sql.exec(q, prefix, end, 0, revision).toArray();
     }
     const rev = rows.length > 0 ? rows[0].current_rev : this.currentRevision();
     const kvs = rows.map((r) => rowToEvent(r).kv);
@@ -768,9 +785,13 @@ export class KineStore {
     this.ctx.acceptWebSocket(server, [prefix]);
     server.serializeAttachment({ prefix, revision });
     if (revision > 0) {
-      const watchPrefix = prefix.endsWith("/") ? escapeLike(prefix) + "%" : escapeLike(prefix);
-      const rows = this.sql.exec(AFTER_SQL, watchPrefix, revision).toArray();
-      for (const row of rows) server.send(JSON.stringify({ events: [rowToEvent(row)] }));
+      const rows = this.sql.exec(AFTER_SQL, revision).toArray();
+      // Filter by prefix in JS instead of SQL LIKE
+      for (const row of rows) {
+        const name = row.thename;
+        const match = prefix.endsWith("/") ? name.startsWith(prefix) : name === prefix;
+        if (match) server.send(JSON.stringify({ events: [rowToEvent(row)] }));
+      }
     }
     return new Response(null, { status: 101, webSocket: client });
   }
@@ -778,7 +799,7 @@ export class KineStore {
   broadcastEvent(key, revision) {
     const sockets = this.ctx.getWebSockets();
     if (sockets.length === 0) return;
-    const rows = this.sql.exec(AFTER_SQL, "%", revision - 1).toArray();
+    const rows = this.sql.exec(AFTER_SQL, revision - 1).toArray();
     if (rows.length === 0) return;
     const events = rows.map(rowToEvent);
     const msg = JSON.stringify({ events });
@@ -800,12 +821,12 @@ export class KineStore {
   scheduleUnboundPods() {
     // Get all current pod entries (latest revision per key)
     const podPrefix = "/registry/pods/";
-    const podQuery = LIST_SQL("AND mkv.name > ?2");
-    const podRows = this.sql.exec(podQuery, escapeLike(podPrefix) + "%", "", 0).toArray();
+    const podQuery = LIST_SQL("AND mkv.name > ?4");
+    const podRows = this.sql.exec(podQuery, podPrefix, prefixEnd(podPrefix), 0, "").toArray();
 
     // Get all current node entries
     const nodePrefix = "/registry/nodes/";
-    const nodeRows = this.sql.exec(podQuery, escapeLike(nodePrefix) + "%", "", 0).toArray();
+    const nodeRows = this.sql.exec(podQuery, nodePrefix, prefixEnd(nodePrefix), 0, "").toArray();
 
     if (nodeRows.length === 0) return; // No nodes available
 
