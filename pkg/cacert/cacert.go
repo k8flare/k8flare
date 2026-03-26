@@ -1,3 +1,5 @@
+//go:build !js
+
 // Package cacert replaces the k3s server-ca.crt with the system CA bundle.
 //
 // When k3s bootstraps, it downloads /v1-k3s/server-ca.crt (the k3s self-signed
@@ -21,10 +23,10 @@ import (
 
 // systemCABundlePaths lists well-known paths for the system CA bundle on Linux.
 var systemCABundlePaths = []string{
-	"/etc/pki/tls/certs/ca-bundle.crt",         // Amazon Linux, RHEL, Fedora
-	"/etc/ssl/certs/ca-certificates.crt",        // Debian, Ubuntu
-	"/etc/ssl/ca-bundle.pem",                    // openSUSE
-	"/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem", // RHEL 7+
+	"/etc/pki/tls/certs/ca-bundle.crt",                  // Amazon Linux, RHEL, Fedora
+	"/etc/ssl/certs/ca-certificates.crt",                 // Debian, Ubuntu
+	"/etc/ssl/ca-bundle.pem",                             // openSUSE
+	"/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem",  // RHEL 7+
 }
 
 // ReplaceServerCA continuously monitors the k3s server-ca.crt file and

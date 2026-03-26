@@ -1,3 +1,5 @@
+//go:build !js
+
 package main
 
 import (
@@ -12,7 +14,7 @@ import (
 	"sync"
 	"syscall"
 
-	"github.com/k2wanko/k3s-on-cloudflare/agent/pkg/cacert"
+	"github.com/k2wanko/k3s-on-cloudflare/pkg/cacert"
 	"github.com/k3s-io/k3s/pkg/agent"
 	"github.com/k3s-io/k3s/pkg/cli/cmds"
 	_ "github.com/k3s-io/k3s/pkg/executor/embed" // registers the embedded executor
