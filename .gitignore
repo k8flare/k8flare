@@ -1,0 +1,7 @@
+build/
+node_modules/
+.wrangler/
+.secrets/
+.dev.vars
+bin/
+kubeconfig.yaml

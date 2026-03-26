@@ -1,0 +1,678 @@
+import goWorker from "./build/worker.mjs";
+
+/**
+ * Map a Kubernetes API URL pathname to a kine storage prefix.
+ *
+ *   /api/v1/namespaces                        → /registry/namespaces/
+ *   /api/v1/namespaces/{ns}/pods              → /registry/pods/{ns}/
+ *   /api/v1/pods                              → /registry/pods/
+ *   /apis/coordination.k8s.io/v1/namespaces/{ns}/leases → /registry/leases/{ns}/
+ */
+function urlToStoragePrefix(pathname) {
+  let path;
+  if (pathname.startsWith("/api/v1/")) {
+    path = pathname.slice(8); // strip "/api/v1/"
+  } else if (pathname.startsWith("/apis/")) {
+    const parts = pathname.split("/");
+    // /apis/{group}/{version}/...  →  parts[4..]
+    path = parts.slice(4).join("/");
+  } else {
+    return null;
+  }
+
+  // Remove trailing slash
+  path = path.replace(/\/$/, "");
+
+  const parts = path.split("/");
+
+  // namespaces/{ns}/{resource} → /registry/{resource}/{ns}/
+  if (parts[0] === "namespaces" && parts.length >= 3) {
+    return "/registry/" + parts[2] + "/" + parts[1] + "/";
+  }
+
+  // {resource} → /registry/{resource}/
+  if (parts.length === 1 && parts[0] !== "") {
+    return "/registry/" + parts[0] + "/";
+  }
+
+  return null;
+}
+
+/**
+ * Convert a kine event (from DO WebSocket) to a Kubernetes WatchEvent.
+ */
+function kineEventToWatchEvent(kineEvent) {
+  let type;
+  if (kineEvent.create) {
+    type = "ADDED";
+  } else if (kineEvent.delete) {
+    type = "DELETED";
+  } else {
+    type = "MODIFIED";
+  }
+
+  let object = {};
+  if (kineEvent.kv && kineEvent.kv.value) {
+    try {
+      object = JSON.parse(atob(kineEvent.kv.value));
+    } catch (_) {
+      // If value is not valid JSON, wrap it as-is
+      object = { rawValue: kineEvent.kv.value };
+    }
+  }
+
+  // Ensure metadata exists and set resourceVersion
+  if (!object.metadata) {
+    object.metadata = {};
+  }
+  object.metadata.resourceVersion = String(kineEvent.kv.modRevision);
+
+  return { type, object };
+}
+
+/**
+ * Handle a watch request by opening a WebSocket to the KineStore DO and
+ * streaming Kubernetes WatchEvent JSON lines back to the client.
+ */
+async function handleWatch(req, env, url) {
+  const token = env.K3S_TOKEN || "k3s-on-cloudflare-token";
+  // Authenticate (accept both Bearer token and Basic Auth)
+  const authHeader = req.headers.get("Authorization") || "";
+  let authenticated = false;
+  if (authHeader.startsWith("Bearer ") && authHeader.slice(7) === token) {
+    authenticated = true;
+  } else if (authHeader.startsWith("Basic ")) {
+    try {
+      const decoded = atob(authHeader.slice(6));
+      const password = decoded.split(":").slice(1).join(":");
+      if (password === token) authenticated = true;
+    } catch (_) {}
+  }
+  if (!authenticated) {
+    return new Response(JSON.stringify({ kind: "Status", apiVersion: "v1", status: "Failure", message: "Unauthorized", code: 401 }), {
+      status: 401,
+      headers: { "Content-Type": "application/json" },
+    });
+  }
+
+  // Determine storage prefix from the URL path
+  const prefix = urlToStoragePrefix(url.pathname);
+  if (!prefix) {
+    return new Response(JSON.stringify({ kind: "Status", apiVersion: "v1", status: "Failure", message: "unable to determine watch prefix", code: 400 }), {
+      status: 400,
+      headers: { "Content-Type": "application/json" },
+    });
+  }
+
+  const resourceVersion = url.searchParams.get("resourceVersion") || "0";
+
+  // Parse fieldSelector into an array of {field, value} pairs
+  const fieldSelectorParam = url.searchParams.get("fieldSelector") || "";
+  const fieldSelectors = fieldSelectorParam
+    ? fieldSelectorParam.split(",").map((s) => {
+        const eqIdx = s.indexOf("=");
+        if (eqIdx === -1) return null;
+        return { field: s.slice(0, eqIdx), value: s.slice(eqIdx + 1) };
+      }).filter(Boolean)
+    : [];
+
+  // Get KineStore DO stub
+  const ns = env.KINE_STORE;
+  const id = ns.idFromName("default");
+  const stub = ns.get(id);
+
+  // Open WebSocket to DO
+  const wsUrl = new URL("/watch", "http://do.internal");
+  wsUrl.searchParams.set("prefix", prefix);
+  wsUrl.searchParams.set("revision", resourceVersion);
+  const wsReq = new Request(wsUrl.toString(), {
+    headers: { "Upgrade": "websocket" },
+  });
+
+  let wsResp;
+  try {
+    wsResp = await stub.fetch(wsReq);
+  } catch (err) {
+    return new Response(JSON.stringify({ kind: "Status", apiVersion: "v1", status: "Failure", message: "failed to connect to storage: " + err.message, code: 500 }), {
+      status: 500,
+      headers: { "Content-Type": "application/json" },
+    });
+  }
+
+  const ws = wsResp.webSocket;
+  if (!ws) {
+    return new Response(JSON.stringify({ kind: "Status", apiVersion: "v1", status: "Failure", message: "failed to establish watch connection", code: 500 }), {
+      status: 500,
+      headers: { "Content-Type": "application/json" },
+    });
+  }
+
+  ws.accept();
+
+  // Stream kine events as Kubernetes WatchEvent JSON lines
+  const { readable, writable } = new TransformStream();
+  const writer = writable.getWriter();
+  const encoder = new TextEncoder();
+
+  ws.addEventListener("message", (event) => {
+    try {
+      const data = JSON.parse(event.data);
+      if (data.events) {
+        for (const kineEvent of data.events) {
+          const watchEvent = kineEventToWatchEvent(kineEvent);
+          // Apply fieldSelector filter if specified
+          if (fieldSelectors.length > 0) {
+            const obj = watchEvent.object;
+            const match = fieldSelectors.every(({ field, value }) => {
+              const parts = field.split(".");
+              let current = obj;
+              for (const part of parts) {
+                if (current == null) return false;
+                current = current[part];
+              }
+              return current === value;
+            });
+            if (!match) continue;
+          }
+          writer.write(encoder.encode(JSON.stringify(watchEvent) + "\n"));
+        }
+      }
+    } catch (_) {
+      // Ignore malformed messages
+    }
+  });
+
+  ws.addEventListener("close", () => {
+    try { writer.close(); } catch (_) {}
+  });
+
+  ws.addEventListener("error", () => {
+    try { writer.close(); } catch (_) {}
+  });
+
+  return new Response(readable, {
+    headers: {
+      "Content-Type": "application/json",
+      "Transfer-Encoding": "chunked",
+      "Cache-Control": "no-cache, no-transform",
+    },
+  });
+}
+
+/**
+ * Detect if a request needs kubelet proxying.
+ * Patterns: /api/v1/namespaces/{ns}/pods/{name}/log
+ *           /api/v1/namespaces/{ns}/pods/{name}/exec
+ */
+function isKubeletProxyRequest(pathname) {
+    return /\/api\/v1\/namespaces\/[^/]+\/pods\/[^/]+\/(log|exec|attach|portforward)/.test(pathname);
+}
+
+/**
+ * Proxy a request to kubelet via VPC Service binding.
+ */
+async function handleKubeletProxy(req, env, url) {
+    const token = env.K3S_TOKEN || "k3s-on-cloudflare-token";
+    // Auth check
+    const authHeader = req.headers.get("Authorization") || "";
+    if (!authHeader.includes(token)) {
+        return new Response("Unauthorized", { status: 401 });
+    }
+
+    // Parse path: /api/v1/namespaces/{ns}/pods/{name}/{subresource}
+    const match = url.pathname.match(/\/api\/v1\/namespaces\/([^/]+)\/pods\/([^/]+)\/(log|exec|attach|portforward)/);
+    if (!match) {
+        return new Response("Bad Request", { status: 400 });
+    }
+    const [, namespace, podName, subresource] = match;
+
+    // Get pod to find node name — call Go WASM to get pod info
+    const podResp = await goWorker.fetch(new Request(
+        `http://internal/api/v1/namespaces/${namespace}/pods/${podName}`,
+        { headers: { "Authorization": `Bearer ${token}` } }
+    ), env);
+
+    if (!podResp.ok) {
+        return podResp;
+    }
+
+    const pod = await podResp.json();
+    const nodeName = pod.spec?.nodeName;
+    if (!nodeName) {
+        return new Response(JSON.stringify({
+            kind: "Status", apiVersion: "v1", status: "Failure",
+            message: `pod ${podName} is not assigned to a node`,
+            code: 400
+        }), { status: 400, headers: { "Content-Type": "application/json" } });
+    }
+
+    // Get container name (first container or from query param)
+    const container = url.searchParams.get("container") || pod.spec.containers?.[0]?.name || "";
+
+    // Build kubelet URL
+    let kubeletPath;
+    switch (subresource) {
+        case "log":
+            kubeletPath = `/containerLogs/${namespace}/${podName}/${container}`;
+            // Pass through query params like follow, tailLines, etc.
+            const params = new URLSearchParams();
+            for (const [k, v] of url.searchParams) {
+                if (k !== "container") params.set(k, v);
+            }
+            if (params.toString()) kubeletPath += `?${params.toString()}`;
+            break;
+        case "exec":
+        case "attach":
+        case "portforward":
+            // These need WebSocket upgrade — return not implemented for now
+            return new Response(JSON.stringify({
+                kind: "Status", apiVersion: "v1", status: "Failure",
+                message: `${subresource} is not yet supported`,
+                code: 501
+            }), { status: 501, headers: { "Content-Type": "application/json" } });
+    }
+
+    // Proxy via VPC Service binding if available
+    if (env.KUBELET_VPC) {
+        try {
+            const kubeletResp = await env.KUBELET_VPC.fetch(
+                new Request(`https://${nodeName}:10250${kubeletPath}`, {
+                    method: req.method,
+                    headers: req.headers,
+                })
+            );
+            return kubeletResp;
+        } catch (err) {
+            return new Response(JSON.stringify({
+                kind: "Status", apiVersion: "v1", status: "Failure",
+                message: `failed to proxy to kubelet: ${err.message}`,
+                code: 502
+            }), { status: 502, headers: { "Content-Type": "application/json" } });
+        }
+    }
+
+    // Fallback: VPC not configured
+    return new Response(JSON.stringify({
+        kind: "Status", apiVersion: "v1", status: "Failure",
+        message: "kubelet proxy not available (KUBELET_VPC binding not configured)",
+        code: 501
+    }), { status: 501, headers: { "Content-Type": "application/json" } });
+}
+
+export default {
+  async fetch(req, env, ctx) {
+    const url = new URL(req.url);
+
+    // Kubelet proxy requests (pods/log, pods/exec, etc.)
+    if (isKubeletProxyRequest(url.pathname)) {
+      return handleKubeletProxy(req, env, url);
+    }
+
+    // Handle watch requests in JS (Go WASM cannot do streaming)
+    if (url.searchParams.get("watch") === "true") {
+      return handleWatch(req, env, url);
+    }
+
+    // Debug: log auth header for supervisor requests
+    if (url.pathname.startsWith("/v1-k3s/")) {
+      console.log(`[DEBUG] ${req.method} ${url.pathname} Auth: ${req.headers.get("Authorization") || "NONE"}`);
+    }
+
+    // All other requests go to Go WASM handler
+    return goWorker.fetch(req, env, ctx);
+  },
+};
+
+// --- KineStore Durable Object (existing) ---
+
+const SCHEMA = [
+  `CREATE TABLE IF NOT EXISTS kine (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT,
+    created INTEGER,
+    deleted INTEGER,
+    create_revision INTEGER,
+    prev_revision INTEGER,
+    lease INTEGER,
+    value BLOB,
+    old_value BLOB
+  )`,
+  `CREATE INDEX IF NOT EXISTS kine_name_index ON kine (name)`,
+  `CREATE INDEX IF NOT EXISTS kine_name_id_index ON kine (name,id)`,
+  `CREATE INDEX IF NOT EXISTS kine_id_deleted_index ON kine (id,deleted)`,
+  `CREATE INDEX IF NOT EXISTS kine_prev_revision_index ON kine (prev_revision)`,
+  `CREATE UNIQUE INDEX IF NOT EXISTS kine_name_prev_revision_uindex ON kine (name, prev_revision)`,
+];
+
+const LIST_SQL = (extraCondition) => `
+  SELECT *
+  FROM (
+    SELECT
+      (SELECT MAX(rkv.id) FROM kine AS rkv) AS current_rev,
+      (SELECT MAX(crkv.prev_revision) FROM kine AS crkv WHERE crkv.name = 'compact_rev_key') AS compact_rev,
+      kv.id AS theid, kv.name AS thename, kv.created, kv.deleted,
+      kv.create_revision, kv.prev_revision, kv.lease, kv.value, kv.old_value
+    FROM kine AS kv
+    JOIN (
+      SELECT MAX(mkv.id) AS id
+      FROM kine AS mkv
+      WHERE mkv.name LIKE ?1 ESCAPE '\\' ${extraCondition}
+      GROUP BY mkv.name
+    ) AS maxkv ON maxkv.id = kv.id
+    WHERE kv.deleted = 0 OR ?
+  ) AS lkv
+  ORDER BY lkv.thename ASC`;
+
+const INSERT_SQL = `INSERT INTO kine(name, created, deleted, create_revision, prev_revision, lease, value, old_value)
+  VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)`;
+
+const AFTER_SQL = `
+  SELECT
+    (SELECT MAX(rkv.id) FROM kine AS rkv) AS current_rev,
+    (SELECT MAX(crkv.prev_revision) FROM kine AS crkv WHERE crkv.name = 'compact_rev_key') AS compact_rev,
+    kv.id AS theid, kv.name AS thename, kv.created, kv.deleted,
+    kv.create_revision, kv.prev_revision, kv.lease, kv.value, kv.old_value
+  FROM kine AS kv
+  WHERE kv.name LIKE ?1 ESCAPE '\\' AND kv.id > ?2
+  ORDER BY kv.id ASC`;
+
+/**
+ * Escape special characters for use in SQL LIKE patterns with ESCAPE '\'.
+ * Characters %, _, and \ are prefixed with a backslash so they match literally.
+ */
+function escapeLike(str) {
+  return str.replace(/[\\%_]/g, (ch) => "\\" + ch);
+}
+
+function rowToEvent(row) {
+  const event = {
+    kv: {
+      key: row.thename,
+      modRevision: row.theid,
+      createRevision: row.create_revision,
+      value: row.value ? arrayBufferToBase64(row.value) : null,
+      lease: row.lease,
+    },
+    create: row.created === 1,
+    delete: row.deleted === 1,
+  };
+  if (event.create) {
+    event.kv.createRevision = event.kv.modRevision;
+  } else {
+    event.prevKV = {
+      modRevision: row.prev_revision,
+      value: row.old_value ? arrayBufferToBase64(row.old_value) : null,
+    };
+  }
+  return event;
+}
+
+function arrayBufferToBase64(buffer) {
+  if (buffer === null || buffer === undefined) return null;
+  if (typeof buffer === "string") return btoa(buffer);
+  const bytes = new Uint8Array(buffer);
+  let binary = "";
+  for (let i = 0; i < bytes.byteLength; i++) {
+    binary += String.fromCharCode(bytes[i]);
+  }
+  return btoa(binary);
+}
+
+function base64ToArrayBuffer(base64) {
+  if (!base64) return null;
+  const binary = atob(base64);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  return bytes.buffer;
+}
+
+function jsonResponse(data, status = 200) {
+  return new Response(JSON.stringify(data), {
+    status,
+    headers: { "Content-Type": "application/json" },
+  });
+}
+
+export class KineStore {
+  constructor(ctx, env) {
+    this.ctx = ctx;
+    this.env = env;
+    this.sql = ctx.storage.sql;
+    this.initialized = false;
+  }
+
+  initialize() {
+    if (this.initialized) return;
+    for (const stmt of SCHEMA) { this.sql.exec(stmt); }
+    this.initialized = true;
+    // Start scheduler alarm
+    this.ctx.storage.setAlarm(Date.now() + 5000);
+  }
+
+  currentRevision() {
+    const row = this.sql.exec("SELECT MAX(id) AS rev FROM kine").one();
+    return row.rev || 0;
+  }
+
+  getCurrent(key, includeDeleted) {
+    const q = LIST_SQL("AND mkv.name > ?2") + " LIMIT 1";
+    const rows = this.sql.exec(q, escapeLike(key), "", includeDeleted ? 1 : 0).toArray();
+    if (rows.length === 0) return { rev: this.currentRevision(), event: null };
+    return { rev: rows[0].current_rev, event: rowToEvent(rows[0]) };
+  }
+
+  insert(key, create, del, createRevision, prevRevision, lease, value, oldValue) {
+    this.sql.exec(INSERT_SQL, key, create ? 1 : 0, del ? 1 : 0, createRevision, prevRevision, lease, value, oldValue);
+    return this.sql.exec("SELECT last_insert_rowid() AS id").one().id;
+  }
+
+  async fetch(request) {
+    this.initialize();
+    const url = new URL(request.url);
+    const path = url.pathname;
+    if (request.headers.get("Upgrade") === "websocket" || path === "/watch") return this.handleWebSocket(request);
+    try {
+      if (path === "/revision" && request.method === "GET") return jsonResponse({ revision: this.currentRevision() });
+      if (path.startsWith("/key/")) {
+        const key = "/" + path.slice(5);
+        switch (request.method) {
+          case "GET": return this.handleGet(key);
+          case "PUT": return this.handlePut(key, await request.json());
+          case "DELETE": return this.handleDelete(key, parseInt(url.searchParams.get("revision") || "0"));
+        }
+      }
+      if (path.startsWith("/list/") && request.method === "GET") {
+        let prefix = "/" + path.slice(6);
+        if (!prefix.endsWith("/")) prefix += "/";
+        return this.handleList(prefix, parseInt(url.searchParams.get("limit") || "0"), parseInt(url.searchParams.get("revision") || "0"));
+      }
+      return new Response("Not found", { status: 404 });
+    } catch (e) {
+      if (e.message && e.message.includes("UNIQUE constraint failed")) return jsonResponse({ error: "key already exists" }, 409);
+      return jsonResponse({ error: e.message || String(e) }, 500);
+    }
+  }
+
+  handleGet(key) {
+    const { rev, event } = this.getCurrent(key, false);
+    if (!event || event.delete) return jsonResponse({ revision: rev, kv: null });
+    return jsonResponse({ revision: rev, kv: event.kv });
+  }
+
+  handlePut(key, body) {
+    const value = body.value ? base64ToArrayBuffer(body.value) : null;
+    const lease = body.lease || 0;
+    const revision = body.revision || 0;
+    if (revision === 0) {
+      const { rev, event } = this.getCurrent(key, true);
+      let prevRevision = rev;
+      if (event && !event.delete) return jsonResponse({ error: "key already exists" }, 409);
+      if (event) prevRevision = event.kv.modRevision;
+      const id = this.insert(key, true, false, 0, prevRevision, lease, value, null);
+      this.broadcastEvent(key, id);
+      return jsonResponse({ revision: id }, 201);
+    } else {
+      const { rev, event } = this.getCurrent(key, false);
+      if (!event || event.delete) return jsonResponse({ revision: rev, kv: null, updated: false });
+      if (event.kv.modRevision !== revision) return jsonResponse({ revision: rev, kv: event.kv, updated: false }, 409);
+      const oldValue = body.value ? base64ToArrayBuffer(event.kv.value) : null;
+      const id = this.insert(key, false, false, event.kv.createRevision, event.kv.modRevision, lease, value, oldValue);
+      const kv = { key, createRevision: event.kv.createRevision, modRevision: id, value: body.value, lease };
+      this.broadcastEvent(key, id);
+      return jsonResponse({ revision: id, kv, updated: true });
+    }
+  }
+
+  handleDelete(key, revision) {
+    const { rev, event } = this.getCurrent(key, true);
+    if (!event) return jsonResponse({ revision: rev, kv: null, deleted: true });
+    if (event.delete) return jsonResponse({ revision: rev, kv: event.kv, deleted: true });
+    if (revision !== 0 && event.kv.modRevision !== revision) return jsonResponse({ revision: rev, kv: event.kv, deleted: false });
+    const oldValue = event.kv.value ? base64ToArrayBuffer(event.kv.value) : null;
+    const id = this.insert(key, false, true, event.kv.createRevision, event.kv.modRevision, 0, oldValue, oldValue);
+    this.broadcastEvent(key, id);
+    return jsonResponse({ revision: id, kv: event.kv, deleted: true });
+  }
+
+  handleList(prefix, limit, revision) {
+    let rows;
+    const likePattern = escapeLike(prefix) + "%";
+    if (revision === 0) {
+      const q = LIST_SQL("AND mkv.name > ?2") + (limit > 0 ? ` LIMIT ${limit}` : "");
+      rows = this.sql.exec(q, likePattern, "", 0).toArray();
+    } else {
+      const q = LIST_SQL("AND mkv.id <= ?2") + (limit > 0 ? ` LIMIT ${limit}` : "");
+      rows = this.sql.exec(q, likePattern, revision, 0).toArray();
+    }
+    const rev = rows.length > 0 ? rows[0].current_rev : this.currentRevision();
+    const kvs = rows.map((r) => rowToEvent(r).kv);
+    return jsonResponse({ revision: rev, count: kvs.length, kvs });
+  }
+
+  handleWebSocket(request) {
+    const url = new URL(request.url);
+    const prefix = url.searchParams.get("prefix") || "/";
+    const revision = parseInt(url.searchParams.get("revision") || "0");
+    const pair = new WebSocketPair();
+    const [client, server] = Object.values(pair);
+    this.ctx.acceptWebSocket(server, [prefix]);
+    server.serializeAttachment({ prefix, revision });
+    if (revision > 0) {
+      const watchPrefix = prefix.endsWith("/") ? escapeLike(prefix) + "%" : escapeLike(prefix);
+      const rows = this.sql.exec(AFTER_SQL, watchPrefix, revision).toArray();
+      for (const row of rows) server.send(JSON.stringify({ events: [rowToEvent(row)] }));
+    }
+    return new Response(null, { status: 101, webSocket: client });
+  }
+
+  broadcastEvent(key, revision) {
+    const sockets = this.ctx.getWebSockets();
+    if (sockets.length === 0) return;
+    const rows = this.sql.exec(AFTER_SQL, "%", revision - 1).toArray();
+    if (rows.length === 0) return;
+    const events = rows.map(rowToEvent);
+    const msg = JSON.stringify({ events });
+    for (const ws of sockets) {
+      const tags = this.ctx.getTags(ws);
+      const prefix = tags[0] || "/";
+      const matches = prefix.endsWith("/") ? key.startsWith(prefix) : key === prefix;
+      if (matches) { try { ws.send(msg); } catch (_) {} }
+    }
+  }
+
+  async alarm() {
+    this.initialize();
+    this.scheduleUnboundPods();
+    // Re-schedule next alarm
+    this.ctx.storage.setAlarm(Date.now() + 5000);
+  }
+
+  scheduleUnboundPods() {
+    // Get all current pod entries (latest revision per key)
+    const podPrefix = "/registry/pods/";
+    const podQuery = LIST_SQL("AND mkv.name > ?2");
+    const podRows = this.sql.exec(podQuery, escapeLike(podPrefix) + "%", "", 0).toArray();
+
+    // Get all current node entries
+    const nodePrefix = "/registry/nodes/";
+    const nodeRows = this.sql.exec(podQuery, escapeLike(nodePrefix) + "%", "", 0).toArray();
+
+    if (nodeRows.length === 0) return; // No nodes available
+
+    // Decode nodes
+    const nodes = [];
+    for (const row of nodeRows) {
+      if (row.deleted === 1) continue;
+      try {
+        const value = row.value;
+        if (!value) continue;
+        const obj = JSON.parse(
+          typeof value === "string"
+            ? atob(value)
+            : new TextDecoder().decode(new Uint8Array(value))
+        );
+        if (obj.metadata && obj.metadata.name) {
+          nodes.push(obj.metadata.name);
+        }
+      } catch (_) {}
+    }
+
+    if (nodes.length === 0) return;
+
+    let nodeIndex = 0;
+
+    for (const row of podRows) {
+      if (row.deleted === 1) continue;
+      try {
+        const value = row.value;
+        if (!value) continue;
+        const raw =
+          typeof value === "string"
+            ? atob(value)
+            : new TextDecoder().decode(new Uint8Array(value));
+        const pod = JSON.parse(raw);
+
+        // Skip if already scheduled
+        if (pod.spec && pod.spec.nodeName && pod.spec.nodeName !== "") continue;
+
+        // Assign to a node (round-robin)
+        if (!pod.spec) pod.spec = {};
+        pod.spec.nodeName = nodes[nodeIndex % nodes.length];
+        nodeIndex++;
+
+        // Re-encode and update
+        const updatedJson = JSON.stringify(pod);
+        const encodedValue = new TextEncoder().encode(updatedJson).buffer;
+
+        // Update the pod in storage using kine insert pattern
+        const key = row.thename;
+        const prevRevision = row.theid;
+
+        this.sql.exec(
+          INSERT_SQL,
+          key,
+          0,
+          0,
+          row.create_revision,
+          prevRevision,
+          0,
+          encodedValue,
+          value
+        );
+
+        // Broadcast the change
+        const newId = this.sql.exec("SELECT last_insert_rowid() AS id").one().id;
+        this.broadcastEvent(key, newId);
+      } catch (e) {
+        // Skip pods that can't be parsed
+        console.error("Scheduler error:", e);
+      }
+    }
+  }
+
+  async webSocketMessage(ws, message) { if (message === "ping") ws.send("pong"); }
+  async webSocketClose(ws, code, reason, wasClean) { ws.close(code, reason); }
+  async webSocketError(ws, error) { ws.close(1011, "WebSocket error"); }
+}

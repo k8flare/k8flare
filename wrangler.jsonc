@@ -1,0 +1,33 @@
+{
+  "name": "k3s",
+  "main": "./worker.mjs",
+  "compatibility_date": "2026-03-24",
+  "account_id": "ed17c5c18eb6052e70234ec181709fba",
+  "build": {
+    "command": "mise exec -- go run github.com/syumai/workers/cmd/workers-assets-gen -mode=go && GOOS=js GOARCH=wasm mise exec -- go build -o ./build/app.wasm ."
+  },
+  "durable_objects": {
+    "bindings": [
+      {
+        "name": "KINE_STORE",
+        "class_name": "KineStore"
+      }
+    ]
+  },
+  // K3S_TOKEN is set via: npx wrangler secret put K3S_TOKEN < .secrets/token
+  // For local dev, wrangler dev reads from .dev.vars file
+  "migrations": [
+    {
+      "tag": "v1",
+      "new_sqlite_classes": ["KineStore"]
+    },
+    {
+      "tag": "v2",
+      "new_sqlite_classes": ["K3sServer"]
+    },
+    {
+      "tag": "v3",
+      "deleted_classes": ["K3sServer"]
+    }
+  ]
+}
