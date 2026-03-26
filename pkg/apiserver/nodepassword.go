@@ -47,7 +47,13 @@ func ValidateNodePassword(ctx context.Context, storage *Storage, nodeName, passw
 
 	storedHash := string(obj.Value)
 	if storedHash != hash {
-		return fmt.Errorf("validate node password: password mismatch for node %q", nodeName)
+		// Password mismatch: the node already authenticated via cluster token,
+		// so allow password update. This handles the case where an EC2 instance
+		// reboots/replaces and regenerates its node password file while keeping
+		// the same node name (via persisted node ID).
+		if _, _, err := storage.Update(ctx, key, []byte(hash), obj.ModRevision); err != nil {
+			return fmt.Errorf("validate node password: update: %w", err)
+		}
 	}
 	return nil
 }
