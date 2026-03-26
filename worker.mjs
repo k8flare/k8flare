@@ -442,6 +442,62 @@ async function handleExecAttach(req, env, url, namespace, podName, container, su
     return new Response(null, responseHeaders);
 }
 
+/**
+ * Stub handler for /v1-k3s/connect (remotedialer tunnel).
+ *
+ * The k3s agent expects this WebSocket endpoint to exist. In a standard k3s
+ * deployment, the server uses this tunnel to route traffic back to the kubelet.
+ * Since we use Workers VPC for kubelet communication, this stub simply accepts
+ * the WebSocket upgrade and keeps the connection alive so the agent's bootstrap
+ * process can complete.
+ */
+async function handleRemotedialConnect(req, env) {
+  const token = env.K3S_TOKEN || "k3s-on-cloudflare-token";
+
+  // Auth check — accept both Bearer and Basic
+  const authHeader = req.headers.get("Authorization") || "";
+  let authenticated = false;
+  if (authHeader.startsWith("Bearer ") && authHeader.slice(7) === token) {
+    authenticated = true;
+  } else if (authHeader.startsWith("Basic ")) {
+    try {
+      const decoded = atob(authHeader.slice(6));
+      const password = decoded.split(":").slice(1).join(":");
+      if (password === token) authenticated = true;
+    } catch (_) {}
+  }
+  if (!authenticated) {
+    return new Response("Unauthorized", { status: 401 });
+  }
+
+  // Must be a WebSocket upgrade request
+  const upgradeHeader = (req.headers.get("Upgrade") || "").toLowerCase();
+  if (upgradeHeader !== "websocket") {
+    return new Response("WebSocket upgrade required", { status: 426 });
+  }
+
+  const [clientWs, serverWs] = Object.values(new WebSocketPair());
+  serverWs.accept();
+
+  const nodeName = req.headers.get("X-Cattle-NodeId") || "unknown";
+  console.log(`[remotedialer] Agent connected: ${nodeName}`);
+
+  // Keep-alive: respond to any message from the agent (remotedialer heartbeats)
+  serverWs.addEventListener("message", (_event) => {
+    // remotedialer sends periodic heartbeat frames; acknowledge silently
+  });
+
+  serverWs.addEventListener("close", (event) => {
+    console.log(`[remotedialer] Agent disconnected: ${nodeName} (code=${event.code})`);
+  });
+
+  serverWs.addEventListener("error", () => {
+    console.log(`[remotedialer] Agent error: ${nodeName}`);
+  });
+
+  return new Response(null, { status: 101, webSocket: clientWs });
+}
+
 export default {
   async fetch(req, env, ctx) {
     const url = new URL(req.url);
@@ -454,6 +510,13 @@ export default {
     // Handle watch requests in JS (Go WASM cannot do streaming)
     if (url.searchParams.get("watch") === "true") {
       return handleWatch(req, env, url);
+    }
+
+    // remotedialer tunnel endpoint — k3s agent connects here via WebSocket.
+    // We use Workers VPC for kubelet communication, so this is a stub that
+    // keeps the connection alive so the agent completes its bootstrap.
+    if (url.pathname === "/v1-k3s/connect") {
+      return handleRemotedialConnect(req, env);
     }
 
     // Debug: log auth header for supervisor requests
