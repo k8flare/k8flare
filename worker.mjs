@@ -74,7 +74,7 @@ function kineEventToWatchEvent(kineEvent) {
  * Handle a watch request by opening a WebSocket to the KineStore DO and
  * streaming Kubernetes WatchEvent JSON lines back to the client.
  */
-async function handleWatch(req, env, url) {
+async function handleWatch(req, env, url, ctx) {
   const token = env.K3S_TOKEN || "k3s-on-cloudflare-token";
   // Authenticate (accept both Bearer token and Basic Auth)
   const authHeader = req.headers.get("Authorization") || "";
@@ -189,6 +189,16 @@ async function handleWatch(req, env, url) {
   ws.addEventListener("error", () => {
     try { writer.close(); } catch (_) {}
   });
+
+  // Keep the Worker alive while the WebSocket is open. Without this, the
+  // Worker exits after returning the Response, which terminates the DO
+  // WebSocket and closes the stream immediately.
+  if (ctx) {
+    ctx.waitUntil(new Promise((resolve) => {
+      ws.addEventListener("close", resolve);
+      ws.addEventListener("error", resolve);
+    }));
+  }
 
   return new Response(readable, {
     headers: {
@@ -497,7 +507,7 @@ export default {
 
     // Handle watch requests in JS (Go WASM cannot do streaming)
     if (url.searchParams.get("watch") === "true") {
-      return handleWatch(req, env, url);
+      return handleWatch(req, env, url, ctx);
     }
 
     // remotedialer tunnel endpoint — k3s agent connects here via WebSocket.
