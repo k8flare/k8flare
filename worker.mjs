@@ -741,6 +741,25 @@ async function handleDynamicWorkerRun(req, env, ctx, name) {
 }
 
 /**
+ * Inject the DynamicWorker API group into the /apis discovery response.
+ */
+async function injectCustomAPIGroup(goResp) {
+  try {
+    const body = await goResp.json();
+    if (body.kind === "APIGroupList" && Array.isArray(body.groups)) {
+      body.groups.push({
+        name: DW_GROUP,
+        versions: [{ groupVersion: DW_API_VERSION, version: DW_VERSION }],
+        preferredVersion: { groupVersion: DW_API_VERSION, version: DW_VERSION },
+      });
+    }
+    return Response.json(body, { status: goResp.status, headers: goResp.headers });
+  } catch {
+    return goResp;
+  }
+}
+
+/**
  * Stub handler for /v1-k3s/connect (remotedialer tunnel).
  *
  * The k3s agent expects this WebSocket endpoint to exist. In a standard k3s
@@ -812,13 +831,59 @@ export default {
       return handleDynamicWorkerAPI(req, env, ctx, subPath);
     }
 
+    // API discovery for the custom group
+    if (url.pathname === `/apis/${DW_GROUP}/${DW_VERSION}` || url.pathname === `/apis/${DW_GROUP}/${DW_VERSION}/`) {
+      return Response.json({
+        kind: "APIResourceList",
+        apiVersion: "v1",
+        groupVersion: DW_API_VERSION,
+        resources: [
+          {
+            name: DW_RESOURCE,
+            singularName: "dynamicworker",
+            namespaced: false,
+            kind: DW_KIND,
+            verbs: ["create", "delete", "get", "list", "update"],
+          },
+          {
+            name: `${DW_RESOURCE}/run`,
+            singularName: "",
+            namespaced: false,
+            kind: DW_KIND,
+            verbs: ["create"],
+          },
+          {
+            name: `${DW_RESOURCE}/status`,
+            singularName: "",
+            namespaced: false,
+            kind: DW_KIND,
+            verbs: ["get"],
+          },
+        ],
+      });
+    }
+    if (url.pathname === `/apis/${DW_GROUP}` || url.pathname === `/apis/${DW_GROUP}/`) {
+      return Response.json({
+        kind: "APIGroup",
+        apiVersion: "v1",
+        name: DW_GROUP,
+        versions: [{ groupVersion: DW_API_VERSION, version: DW_VERSION }],
+        preferredVersion: { groupVersion: DW_API_VERSION, version: DW_VERSION },
+      });
+    }
+
     // Debug: log auth header for supervisor requests
     if (url.pathname.startsWith("/v1-k3s/")) {
       console.log(`[DEBUG] ${req.method} ${url.pathname} Auth: ${req.headers.get("Authorization") || "NONE"}`);
     }
 
-    // All other requests go to Go WASM handler
-    return goWorker.fetch(req, env, ctx);
+    // All other requests go to Go WASM handler.
+    // For /apis, inject our custom group into the response.
+    const goResp = await goWorker.fetch(req, env, ctx);
+    if (url.pathname === "/apis" || url.pathname === "/apis/") {
+      return injectCustomAPIGroup(goResp);
+    }
+    return goResp;
   },
 };
 
