@@ -688,22 +688,11 @@ func TestSupervisorCACerts(t *testing.T) {
 		t.Fatalf("Read body: %v", err)
 	}
 
-	if !strings.HasPrefix(string(body), "-----BEGIN CERTIFICATE-----") {
-		t.Fatalf("Body does not start with PEM header: %s", string(body)[:80])
-	}
-
-	block, _ := pem.Decode(body)
-	if block == nil {
-		t.Fatal("Failed to decode PEM block")
-	}
-
-	cert, err := x509.ParseCertificate(block.Bytes)
-	if err != nil {
-		t.Fatalf("ParseCertificate: %v", err)
-	}
-
-	if !cert.IsCA {
-		t.Error("Expected CA certificate (IsCA=true)")
+	// /cacerts returns an empty body so the k3s agent falls back to system CAs.
+	// This is intentional: Cloudflare terminates TLS with a publicly trusted cert,
+	// so the agent doesn't need a custom CA for the server connection.
+	if len(body) != 0 {
+		t.Fatalf("Expected empty body, got %d bytes", len(body))
 	}
 }
 

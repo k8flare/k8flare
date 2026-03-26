@@ -47,15 +47,15 @@ func defaultClusterConfig() clusterConfig {
 // These endpoints are called by k3s agents during bootstrap to obtain CA certificates,
 // cluster configuration, signed certificates, and server information.
 func RegisterSupervisorHandlers(mux *http.ServeMux, cam *CAManager, storage *Storage, tokenFn TokenFunc, serverURL string) {
-	// 1. /cacerts — unauthenticated, returns server CA cert
+	// 1. /cacerts — unauthenticated, returns empty so the agent uses system CAs.
+	// Cloudflare terminates TLS with a publicly trusted certificate. If we returned
+	// our self-signed CA here, the agent would use it as the sole trust root and
+	// reject Cloudflare's certificate. An empty response makes the agent fall back
+	// to the OS CA bundle, which trusts Cloudflare's cert chain.
+	// The CA used in kubeconfigs comes from /v1-k3s/server-ca.crt (separate endpoint).
 	mux.HandleFunc("GET /cacerts", func(w http.ResponseWriter, r *http.Request) {
-		if err := cam.Initialize(r.Context()); err != nil {
-			http.Error(w, "failed to initialize CA: "+err.Error(), http.StatusInternalServerError)
-			return
-		}
 		w.Header().Set("Content-Type", "text/plain")
 		w.WriteHeader(http.StatusOK)
-		w.Write(cam.ServerCACertPEM())
 	})
 
 	// 2. /v1-k3s/config — returns cluster configuration JSON
