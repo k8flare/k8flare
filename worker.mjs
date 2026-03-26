@@ -453,7 +453,7 @@ async function handleExecAttach(req, env, url, namespace, podName, container, su
 }
 
 // ---------------------------------------------------------------------------
-// DynamicWorker CRD — operator.k3s.kflare.k2wanko.dev/v1alpha1
+// DynamicWorker CRD + WorkerTrigger CRD — operator.k3s.kflare.k2wanko.dev/v1alpha1
 // ---------------------------------------------------------------------------
 
 const DW_GROUP = "operator.k3s.kflare.k2wanko.dev";
@@ -463,6 +463,15 @@ const DW_KIND = "DynamicWorker";
 const DW_LIST_KIND = "DynamicWorkerList";
 const DW_API_VERSION = `${DW_GROUP}/${DW_VERSION}`;
 const DW_PREFIX = `/registry/${DW_RESOURCE}.${DW_GROUP}/`;
+
+const WT_RESOURCE = "workertriggers";
+const WT_KIND = "WorkerTrigger";
+const WT_LIST_KIND = "WorkerTriggerList";
+const WT_PREFIX = `/registry/${WT_RESOURCE}.${DW_GROUP}/`;
+
+// ---------------------------------------------------------------------------
+// Auth / error / stub helpers
+// ---------------------------------------------------------------------------
 
 function dwAuth(req, env) {
   const token = env.K3S_TOKEN || "k3s-on-cloudflare-token";
@@ -483,21 +492,31 @@ function dwStub(env) {
   return env.KINE_STORE.get(env.KINE_STORE.idFromName("default"));
 }
 
-/** Read a DynamicWorker from kine. Returns { obj, modRevision } or null. */
-async function dwGet(env, name) {
-  const key = DW_PREFIX + name;
+// ---------------------------------------------------------------------------
+// Key helpers
+// ---------------------------------------------------------------------------
+
+function crKey(prefix, namespace, name) { return prefix + namespace + "/" + name; }
+function crListPrefix(prefix, namespace) { return namespace ? prefix + namespace + "/" : prefix; }
+
+// ---------------------------------------------------------------------------
+// Generic CRUD helpers (used for both DynamicWorker and WorkerTrigger)
+// ---------------------------------------------------------------------------
+
+async function crGet(env, prefix, namespace, name) {
+  const key = crKey(prefix, namespace, name);
   const resp = await dwStub(env).fetch(new Request("http://do.internal/key" + key));
   if (!resp.ok) return null;
   const body = await resp.json();
   if (!body.kv) return null;
-  const value = body.kv.value;
-  const raw = typeof value === "string" ? atob(value) : new TextDecoder().decode(new Uint8Array(value));
+  const v = body.kv.value;
+  const raw = typeof v === "string" ? atob(v) : new TextDecoder().decode(new Uint8Array(v));
   return { obj: JSON.parse(raw), modRevision: body.kv.modRevision };
 }
 
-/** List all DynamicWorkers from kine. DO routes: GET /list/{prefix} → { kvs: [...] } */
-async function dwList(env) {
-  const resp = await dwStub(env).fetch(new Request("http://do.internal/list" + DW_PREFIX));
+async function crList(env, prefix, namespace) {
+  const lp = crListPrefix(prefix, namespace);
+  const resp = await dwStub(env).fetch(new Request("http://do.internal/list" + lp));
   if (!resp.ok) return [];
   const body = await resp.json();
   return (body.kvs || []).map(kv => {
@@ -507,29 +526,53 @@ async function dwList(env) {
   });
 }
 
-/** Write a DynamicWorker to kine. DO routes: PUT /key/{path} */
-async function dwPut(env, obj, prevRevision) {
-  const key = DW_PREFIX + obj.metadata.name;
+async function crPut(env, prefix, obj, prevRevision) {
+  const key = crKey(prefix, obj.metadata.namespace, obj.metadata.name);
   const encoded = new TextEncoder().encode(JSON.stringify(obj));
   let binary = "";
   for (let i = 0; i < encoded.length; i++) binary += String.fromCharCode(encoded[i]);
   const value = btoa(binary);
   const reqBody = { value };
   if (prevRevision !== undefined) reqBody.revision = prevRevision;
-  const resp = await dwStub(env).fetch(new Request("http://do.internal/key" + key, {
+  return dwStub(env).fetch(new Request("http://do.internal/key" + key, {
     method: "PUT",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(reqBody),
   }));
-  return resp;
 }
 
-/** Delete a DynamicWorker from kine. DO routes: DELETE /key/{path} */
-async function dwDelete(env, name) {
-  const key = DW_PREFIX + name;
-  const resp = await dwStub(env).fetch(new Request("http://do.internal/key" + key, { method: "DELETE" }));
-  return resp;
+async function crDelete(env, prefix, namespace, name) {
+  const key = crKey(prefix, namespace, name);
+  return dwStub(env).fetch(new Request("http://do.internal/key" + key, { method: "DELETE" }));
 }
+
+// ---------------------------------------------------------------------------
+// Condition helpers (Kubernetes-style status conditions)
+// ---------------------------------------------------------------------------
+
+function makeCondition(type, status, reason, message) {
+  return { type, status, reason, message: message || "", lastTransitionTime: new Date().toISOString() };
+}
+
+function setCondition(statusObj, condition) {
+  if (!statusObj.conditions) statusObj.conditions = [];
+  const idx = statusObj.conditions.findIndex(c => c.type === condition.type);
+  if (idx >= 0) {
+    const existing = statusObj.conditions[idx];
+    if (existing.status !== condition.status) {
+      statusObj.conditions[idx] = condition;
+    } else {
+      existing.reason = condition.reason;
+      existing.message = condition.message;
+    }
+  } else {
+    statusObj.conditions.push(condition);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// DynamicWorker validation / defaults
+// ---------------------------------------------------------------------------
 
 /** Validate DynamicWorker spec. */
 function dwValidate(spec) {
@@ -546,8 +589,10 @@ function dwApplyDefaults(obj) {
   if (!obj.apiVersion) obj.apiVersion = DW_API_VERSION;
   if (!obj.kind) obj.kind = DW_KIND;
   if (!obj.metadata) obj.metadata = {};
+  if (!obj.metadata.namespace) obj.metadata.namespace = "default";
   if (!obj.metadata.uid) obj.metadata.uid = crypto.randomUUID();
   if (!obj.metadata.creationTimestamp) obj.metadata.creationTimestamp = new Date().toISOString();
+  if (obj.metadata.generation === undefined) obj.metadata.generation = 1;
   if (!obj.spec) obj.spec = {};
   if (!obj.spec.mainModule) obj.spec.mainModule = "index.js";
   if (!obj.spec.compatibilityDate) obj.spec.compatibilityDate = "2026-03-24";
@@ -555,42 +600,103 @@ function dwApplyDefaults(obj) {
   if (!obj.status) obj.status = {};
 }
 
-/**
- * Handle DynamicWorker CRD API requests.
- *
- * Routes:
- *   GET    /apis/.../dynamicworkers           — list
- *   GET    /apis/.../dynamicworkers/{name}     — get
- *   POST   /apis/.../dynamicworkers           — create
- *   PUT    /apis/.../dynamicworkers/{name}     — update
- *   DELETE /apis/.../dynamicworkers/{name}     — delete
- *   POST   /apis/.../dynamicworkers/{name}/run — execute via Dynamic Worker
- */
-async function handleDynamicWorkerAPI(req, env, ctx, path) {
+// ---------------------------------------------------------------------------
+// WorkerTrigger validation / defaults
+// ---------------------------------------------------------------------------
+
+function wtValidate(spec) {
+  if (!spec) return "spec is required";
+  if (!spec.workerRef?.name) return "spec.workerRef.name is required";
+  if (!spec.type) return "spec.type is required (http or cron)";
+  if (spec.type !== "http" && spec.type !== "cron") return "spec.type must be http or cron";
+  if (spec.type === "http" && !spec.http?.path) return "spec.http.path is required";
+  if (spec.type === "cron" && !spec.cron?.schedule) return "spec.cron.schedule is required";
+  return null;
+}
+
+function wtApplyDefaults(obj) {
+  if (!obj.apiVersion) obj.apiVersion = DW_API_VERSION;
+  if (!obj.kind) obj.kind = WT_KIND;
+  if (!obj.metadata) obj.metadata = {};
+  if (!obj.metadata.namespace) obj.metadata.namespace = "default";
+  if (!obj.metadata.uid) obj.metadata.uid = crypto.randomUUID();
+  if (!obj.metadata.creationTimestamp) obj.metadata.creationTimestamp = new Date().toISOString();
+  if (obj.metadata.generation === undefined) obj.metadata.generation = 1;
+  if (!obj.status) obj.status = {};
+}
+
+// ---------------------------------------------------------------------------
+// Path parser for namespaced custom-group resources
+// ---------------------------------------------------------------------------
+
+function parseCustomGroupPath(path) {
+  const p = path.replace(/\/$/, "");
+  if (!p) return null;
+  const parts = p.split("/");
+  // namespaces/{ns}/{resource}[/{name}[/{sub}]]
+  if (parts[0] === "namespaces" && parts.length >= 3) {
+    return { namespace: parts[1], resource: parts[2], name: parts[3] || "", subresource: parts[4] || "" };
+  }
+  // {resource} — all-namespace list
+  if (parts.length === 1) {
+    return { namespace: "", resource: parts[0], name: "", subresource: "" };
+  }
+  return null;
+}
+
+// ---------------------------------------------------------------------------
+// Custom API group router
+// ---------------------------------------------------------------------------
+
+async function handleCustomGroupAPI(req, env, ctx, path) {
   if (!dwAuth(req, env)) return dwError(401, "Unauthorized");
 
-  // Parse: path is after /apis/operator.k3s.kflare.k2wanko.dev/v1alpha1/
-  // e.g. "dynamicworkers", "dynamicworkers/my-func", "dynamicworkers/my-func/run"
-  const parts = path.split("/").filter(Boolean);
-  if (parts[0] !== DW_RESOURCE) return dwError(404, `unknown resource "${parts[0]}"`);
+  const parsed = parseCustomGroupPath(path);
+  if (!parsed) return dwError(404, `invalid path "${path}"`);
 
-  const name = parts[1] || "";
-  const subresource = parts[2] || "";
+  const { namespace, resource, name, subresource } = parsed;
 
+  if (resource === DW_RESOURCE) {
+    return handleDynamicWorkerCRUD(req, env, ctx, namespace, name, subresource);
+  }
+  if (resource === WT_RESOURCE) {
+    return handleWorkerTriggerCRUD(req, env, ctx, namespace, name, subresource);
+  }
+  return dwError(404, `unknown resource "${resource}"`);
+}
+
+// ---------------------------------------------------------------------------
+// DynamicWorker CRUD handler
+// ---------------------------------------------------------------------------
+
+async function handleDynamicWorkerCRUD(req, env, ctx, namespace, name, subresource) {
   // POST .../dynamicworkers/{name}/run — execute
   if (subresource === "run" && name && req.method === "POST") {
-    return handleDynamicWorkerRun(req, env, ctx, name);
+    return handleDynamicWorkerRun(req, env, ctx, namespace, name);
   }
+
+  // PUT .../dynamicworkers/{name}/status — update status only
+  if (subresource === "status" && name) {
+    if (req.method === "PUT") return handleDynamicWorkerStatusUpdate(req, env, namespace, name);
+    if (req.method === "GET") {
+      const result = await crGet(env, DW_PREFIX, namespace, name);
+      if (!result) return dwError(404, `${DW_RESOURCE} "${name}" not found`);
+      return Response.json(result.obj);
+    }
+    return dwError(405, `method ${req.method} not allowed on status`);
+  }
+
   if (subresource) return dwError(404, `unknown subresource "${subresource}"`);
 
   switch (req.method) {
     case "GET": {
       if (name) {
-        const result = await dwGet(env, name);
+        const result = await crGet(env, DW_PREFIX, namespace, name);
         if (!result) return dwError(404, `${DW_RESOURCE} "${name}" not found`);
         return Response.json(result.obj);
       }
-      const items = await dwList(env);
+      // List — namespace="" means all-namespace list
+      const items = await crList(env, DW_PREFIX, namespace);
       return Response.json({
         apiVersion: DW_API_VERSION,
         kind: DW_LIST_KIND,
@@ -604,10 +710,11 @@ async function handleDynamicWorkerAPI(req, env, ctx, path) {
       let obj;
       try { obj = await req.json(); } catch { return dwError(400, "invalid JSON"); }
       if (!obj.metadata?.name) return dwError(400, "metadata.name is required");
+      if (namespace) obj.metadata.namespace = namespace;
       dwApplyDefaults(obj);
       const err = dwValidate(obj.spec);
       if (err) return dwError(400, err);
-      const resp = await dwPut(env, obj); // revision=0 → create
+      const resp = await crPut(env, DW_PREFIX, obj);
       if (!resp.ok) {
         const r = await resp.json().catch(() => ({}));
         if (resp.status === 409) return dwError(409, `${DW_RESOURCE} "${obj.metadata.name}" already exists`);
@@ -622,13 +729,19 @@ async function handleDynamicWorkerAPI(req, env, ctx, path) {
       if (!name) return dwError(400, "name is required for update");
       let obj;
       try { obj = await req.json(); } catch { return dwError(400, "invalid JSON"); }
-      const existing = await dwGet(env, name);
+      const existing = await crGet(env, DW_PREFIX, namespace, name);
       if (!existing) return dwError(404, `${DW_RESOURCE} "${name}" not found`);
-      obj.metadata = { ...existing.obj.metadata, ...obj.metadata, name };
+      obj.metadata = { ...existing.obj.metadata, ...obj.metadata, name, namespace: namespace || existing.obj.metadata.namespace };
+      // Bump generation if spec changed
+      if (JSON.stringify(obj.spec) !== JSON.stringify(existing.obj.spec)) {
+        obj.metadata.generation = (existing.obj.metadata.generation || 0) + 1;
+      }
+      // Preserve status from existing (spec-only update via PUT)
+      obj.status = existing.obj.status;
       dwApplyDefaults(obj);
       const err = dwValidate(obj.spec);
       if (err) return dwError(400, err);
-      const resp = await dwPut(env, obj, existing.modRevision);
+      const resp = await crPut(env, DW_PREFIX, obj, existing.modRevision);
       if (!resp.ok) return dwError(409, "conflict: resource was modified");
       const r = await resp.json();
       obj.metadata.resourceVersion = String(r.revision);
@@ -637,9 +750,9 @@ async function handleDynamicWorkerAPI(req, env, ctx, path) {
 
     case "DELETE": {
       if (!name) return dwError(400, "name is required for delete");
-      const existing = await dwGet(env, name);
+      const existing = await crGet(env, DW_PREFIX, namespace, name);
       if (!existing) return dwError(404, `${DW_RESOURCE} "${name}" not found`);
-      await dwDelete(env, name);
+      await crDelete(env, DW_PREFIX, namespace, name);
       return Response.json({ kind: "Status", apiVersion: "v1", status: "Success", message: `${DW_RESOURCE} "${name}" deleted` });
     }
 
@@ -648,6 +761,180 @@ async function handleDynamicWorkerAPI(req, env, ctx, path) {
   }
 }
 
+// ---------------------------------------------------------------------------
+// DynamicWorker /status subresource handler
+// ---------------------------------------------------------------------------
+
+async function handleDynamicWorkerStatusUpdate(req, env, namespace, name) {
+  let incoming;
+  try { incoming = await req.json(); } catch { return dwError(400, "invalid JSON"); }
+
+  const existing = await crGet(env, DW_PREFIX, namespace, name);
+  if (!existing) return dwError(404, `${DW_RESOURCE} "${name}" not found`);
+
+  // Status subresource: only update status, preserve spec
+  const updated = { ...existing.obj };
+  updated.status = incoming.status || {};
+  // Record observedGeneration if caller did not set it
+  if (updated.status.observedGeneration === undefined) {
+    updated.status.observedGeneration = updated.metadata.generation || 1;
+  }
+
+  const resp = await crPut(env, DW_PREFIX, updated, existing.modRevision);
+  if (!resp.ok) return dwError(409, "conflict: resource was modified");
+  const r = await resp.json();
+  updated.metadata.resourceVersion = String(r.revision);
+  return Response.json(updated);
+}
+
+// ---------------------------------------------------------------------------
+// WorkerTrigger CRUD handler
+// ---------------------------------------------------------------------------
+
+async function handleWorkerTriggerCRUD(req, env, ctx, namespace, name, subresource) {
+  // PUT .../workertriggers/{name}/status
+  if (subresource === "status" && name) {
+    if (req.method === "PUT") return handleWorkerTriggerStatusUpdate(req, env, namespace, name);
+    if (req.method === "GET") {
+      const result = await crGet(env, WT_PREFIX, namespace, name);
+      if (!result) return dwError(404, `${WT_RESOURCE} "${name}" not found`);
+      return Response.json(result.obj);
+    }
+    return dwError(405, `method ${req.method} not allowed on status`);
+  }
+
+  if (subresource) return dwError(404, `unknown subresource "${subresource}"`);
+
+  switch (req.method) {
+    case "GET": {
+      if (name) {
+        const result = await crGet(env, WT_PREFIX, namespace, name);
+        if (!result) return dwError(404, `${WT_RESOURCE} "${name}" not found`);
+        return Response.json(result.obj);
+      }
+      const items = await crList(env, WT_PREFIX, namespace);
+      return Response.json({
+        apiVersion: DW_API_VERSION,
+        kind: WT_LIST_KIND,
+        metadata: {},
+        items,
+      });
+    }
+
+    case "POST": {
+      if (name) return dwError(405, "POST with name not allowed; use PUT to update");
+      let obj;
+      try { obj = await req.json(); } catch { return dwError(400, "invalid JSON"); }
+      if (!obj.metadata?.name) return dwError(400, "metadata.name is required");
+      if (namespace) obj.metadata.namespace = namespace;
+      wtApplyDefaults(obj);
+      const err = wtValidate(obj.spec);
+      if (err) return dwError(400, err);
+      const resp = await crPut(env, WT_PREFIX, obj);
+      if (!resp.ok) {
+        const r = await resp.json().catch(() => ({}));
+        if (resp.status === 409) return dwError(409, `${WT_RESOURCE} "${obj.metadata.name}" already exists`);
+        return dwError(500, r.error || "storage error");
+      }
+      const r = await resp.json();
+      obj.metadata.resourceVersion = String(r.revision);
+      return Response.json(obj, { status: 201 });
+    }
+
+    case "PUT": {
+      if (!name) return dwError(400, "name is required for update");
+      let obj;
+      try { obj = await req.json(); } catch { return dwError(400, "invalid JSON"); }
+      const existing = await crGet(env, WT_PREFIX, namespace, name);
+      if (!existing) return dwError(404, `${WT_RESOURCE} "${name}" not found`);
+      obj.metadata = { ...existing.obj.metadata, ...obj.metadata, name, namespace: namespace || existing.obj.metadata.namespace };
+      if (JSON.stringify(obj.spec) !== JSON.stringify(existing.obj.spec)) {
+        obj.metadata.generation = (existing.obj.metadata.generation || 0) + 1;
+      }
+      obj.status = existing.obj.status;
+      wtApplyDefaults(obj);
+      const err = wtValidate(obj.spec);
+      if (err) return dwError(400, err);
+      const resp = await crPut(env, WT_PREFIX, obj, existing.modRevision);
+      if (!resp.ok) return dwError(409, "conflict: resource was modified");
+      const r = await resp.json();
+      obj.metadata.resourceVersion = String(r.revision);
+      return Response.json(obj);
+    }
+
+    case "DELETE": {
+      if (!name) return dwError(400, "name is required for delete");
+      const existing = await crGet(env, WT_PREFIX, namespace, name);
+      if (!existing) return dwError(404, `${WT_RESOURCE} "${name}" not found`);
+      await crDelete(env, WT_PREFIX, namespace, name);
+      return Response.json({ kind: "Status", apiVersion: "v1", status: "Success", message: `${WT_RESOURCE} "${name}" deleted` });
+    }
+
+    default:
+      return dwError(405, `method ${req.method} not allowed`);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// WorkerTrigger /status subresource handler
+// ---------------------------------------------------------------------------
+
+async function handleWorkerTriggerStatusUpdate(req, env, namespace, name) {
+  let incoming;
+  try { incoming = await req.json(); } catch { return dwError(400, "invalid JSON"); }
+
+  const existing = await crGet(env, WT_PREFIX, namespace, name);
+  if (!existing) return dwError(404, `${WT_RESOURCE} "${name}" not found`);
+
+  const updated = { ...existing.obj };
+  updated.status = incoming.status || {};
+  if (updated.status.observedGeneration === undefined) {
+    updated.status.observedGeneration = updated.metadata.generation || 1;
+  }
+
+  const resp = await crPut(env, WT_PREFIX, updated, existing.modRevision);
+  if (!resp.ok) return dwError(409, "conflict: resource was modified");
+  const r = await resp.json();
+  updated.metadata.resourceVersion = String(r.revision);
+  return Response.json(updated);
+}
+
+// ---------------------------------------------------------------------------
+// envFrom resolver — resolve Secret/ConfigMap references for /run
+// ---------------------------------------------------------------------------
+
+async function resolveEnvFrom(env, namespace, envFromList) {
+  if (!envFromList || envFromList.length === 0) return {};
+  const resolved = {};
+  for (const ref of envFromList) {
+    let resourceKey;
+    if (ref.secretRef) {
+      resourceKey = `/registry/secrets/${namespace}/${ref.secretRef.name}`;
+    } else if (ref.configMapRef) {
+      resourceKey = `/registry/configmaps/${namespace}/${ref.configMapRef.name}`;
+    } else continue;
+
+    const resp = await dwStub(env).fetch(new Request("http://do.internal/key" + resourceKey));
+    if (!resp.ok) {
+      if (ref.optional) continue;
+      throw new Error(`envFrom: "${resourceKey}" not found`);
+    }
+    const body = await resp.json();
+    if (!body.kv?.value) { if (ref.optional) continue; throw new Error(`envFrom: "${resourceKey}" empty`); }
+    const raw = typeof body.kv.value === "string" ? atob(body.kv.value) : new TextDecoder().decode(new Uint8Array(body.kv.value));
+    const resource = JSON.parse(raw);
+    const prefix = (ref.secretRef?.prefix || ref.configMapRef?.prefix || "");
+    for (const [k, v] of Object.entries(resource.data || {})) {
+      resolved[prefix + k] = ref.secretRef ? atob(v) : v;
+    }
+  }
+  return resolved;
+}
+
+// ---------------------------------------------------------------------------
+// DynamicWorker /run handler
+// ---------------------------------------------------------------------------
+
 /**
  * Execute a DynamicWorker's code via the LOADER binding.
  *
@@ -655,8 +942,8 @@ async function handleDynamicWorkerAPI(req, env, ctx, path) {
  * spec, and runs it in a sandboxed V8 isolate. The request body is passed as
  * input to the worker's fetch handler.
  */
-async function handleDynamicWorkerRun(req, env, ctx, name) {
-  const result = await dwGet(env, name);
+async function handleDynamicWorkerRun(req, env, ctx, namespace, name) {
+  const result = await crGet(env, DW_PREFIX, namespace, name);
   if (!result) return dwError(404, `${DW_RESOURCE} "${name}" not found`);
 
   const obj = result.obj;
@@ -693,14 +980,24 @@ async function handleDynamicWorkerRun(req, env, ctx, name) {
     workerCode.compatibilityFlags = spec.compatibilityFlags;
   }
 
-  // Pass spec.env as plain env (structured clonable values only)
+  // Resolve envFrom (secrets/configmaps) and merge with spec.env
+  let workerEnv = {};
   if (spec.env && typeof spec.env === "object") {
-    workerCode.env = spec.env;
+    workerEnv = { ...spec.env };
+  }
+  try {
+    const fromEnv = await resolveEnvFrom(env, obj.metadata.namespace, spec.envFrom);
+    workerEnv = { ...fromEnv, ...workerEnv }; // spec.env takes precedence
+  } catch (err) {
+    return dwError(400, err.message);
+  }
+  if (Object.keys(workerEnv).length > 0) {
+    workerCode.env = workerEnv;
   }
 
   try {
     // Use get() with resource UID + generation as cache key for stable IDs
-    const cacheId = `${name}:${obj.metadata.uid}:${obj.metadata.resourceVersion || "0"}`;
+    const cacheId = `${namespace}/${name}:${obj.metadata.uid}:${obj.metadata.resourceVersion || "0"}`;
     const worker = env.LOADER.get(cacheId, () => workerCode);
 
     // Forward the incoming request body as input
@@ -719,11 +1016,13 @@ async function handleDynamicWorkerRun(req, env, ctx, name) {
 
     const response = await entrypoint.fetch(proxyReq);
 
-    // Best-effort status update (don't block response)
-    obj.status = obj.status || {};
-    obj.status.lastRunTime = new Date().toISOString();
-    obj.status.phase = "Succeeded";
-    dwPut(env, obj, result.modRevision).catch(() => {});
+    // Best-effort status update using conditions pattern
+    const statusObj = obj.status || {};
+    statusObj.observedGeneration = obj.metadata.generation || 1;
+    statusObj.lastRunTime = new Date().toISOString();
+    setCondition(statusObj, makeCondition("LastRun", "True", "Succeeded", ""));
+    obj.status = statusObj;
+    crPut(env, DW_PREFIX, obj, result.modRevision).catch(() => {});
 
     // Return the Dynamic Worker's response directly
     return new Response(response.body, {
@@ -731,13 +1030,88 @@ async function handleDynamicWorkerRun(req, env, ctx, name) {
       headers: response.headers,
     });
   } catch (err) {
-    obj.status = obj.status || {};
-    obj.status.lastRunTime = new Date().toISOString();
-    obj.status.phase = "Failed";
-    obj.status.message = err.message || String(err);
-    dwPut(env, obj, result.modRevision).catch(() => {});
+    const statusObj = obj.status || {};
+    statusObj.observedGeneration = obj.metadata.generation || 1;
+    statusObj.lastRunTime = new Date().toISOString();
+    setCondition(statusObj, makeCondition("LastRun", "False", "Failed", err.message || String(err)));
+    obj.status = statusObj;
+    crPut(env, DW_PREFIX, obj, result.modRevision).catch(() => {});
     return Response.json({ ok: false, error: err.message || String(err) }, { status: 500 });
   }
+}
+
+// ---------------------------------------------------------------------------
+// HTTP trigger dispatch — POST /trigger/{path}
+// ---------------------------------------------------------------------------
+
+async function handleHTTPTrigger(req, env, ctx, url) {
+  const triggerPath = url.pathname.slice("/trigger".length);
+  const triggers = await crList(env, WT_PREFIX, "");
+  const match = triggers.find(t =>
+    t.spec?.type === "http" && t.spec.http?.path === triggerPath &&
+    (!t.spec.http.methods?.length || t.spec.http.methods.includes(req.method))
+  );
+  if (!match) return dwError(404, `no trigger matches "${triggerPath}"`);
+  return handleDynamicWorkerRun(req, env, ctx, match.metadata.namespace, match.spec.workerRef.name);
+}
+
+// ---------------------------------------------------------------------------
+// API discovery responses
+// ---------------------------------------------------------------------------
+
+function dwDiscoveryResources() {
+  return Response.json({
+    kind: "APIResourceList",
+    apiVersion: "v1",
+    groupVersion: DW_API_VERSION,
+    resources: [
+      {
+        name: DW_RESOURCE,
+        singularName: "dynamicworker",
+        namespaced: true,
+        kind: DW_KIND,
+        verbs: ["create", "delete", "get", "list", "update"],
+      },
+      {
+        name: `${DW_RESOURCE}/run`,
+        singularName: "",
+        namespaced: true,
+        kind: DW_KIND,
+        verbs: ["create"],
+      },
+      {
+        name: `${DW_RESOURCE}/status`,
+        singularName: "",
+        namespaced: true,
+        kind: DW_KIND,
+        verbs: ["get", "update"],
+      },
+      {
+        name: WT_RESOURCE,
+        singularName: "workertrigger",
+        namespaced: true,
+        kind: WT_KIND,
+        verbs: ["create", "delete", "get", "list", "update"],
+      },
+      {
+        name: `${WT_RESOURCE}/status`,
+        singularName: "",
+        namespaced: true,
+        kind: WT_KIND,
+        verbs: ["get", "update"],
+      },
+    ],
+  });
+}
+
+function dwDiscoveryGroup() {
+  return Response.json({
+    kind: "APIGroup",
+    apiVersion: "v1",
+    name: DW_GROUP,
+    versions: [{ groupVersion: DW_API_VERSION, version: DW_VERSION }],
+    preferredVersion: { groupVersion: DW_API_VERSION, version: DW_VERSION },
+  });
 }
 
 /**
@@ -824,52 +1198,23 @@ export default {
       return handleRemotedialConnect(req, env);
     }
 
-    // DynamicWorker CRD API — operator.k3s.kflare.k2wanko.dev/v1alpha1
-    const dwPrefix = `/apis/${DW_GROUP}/${DW_VERSION}/`;
-    if (url.pathname.startsWith(dwPrefix)) {
-      const subPath = url.pathname.slice(dwPrefix.length);
-      return handleDynamicWorkerAPI(req, env, ctx, subPath);
+    // Custom API group: DynamicWorker + WorkerTrigger
+    const dwGroupPrefix = `/apis/${DW_GROUP}/${DW_VERSION}/`;
+    if (url.pathname.startsWith(dwGroupPrefix)) {
+      return handleCustomGroupAPI(req, env, ctx, url.pathname.slice(dwGroupPrefix.length));
     }
 
     // API discovery for the custom group
     if (url.pathname === `/apis/${DW_GROUP}/${DW_VERSION}` || url.pathname === `/apis/${DW_GROUP}/${DW_VERSION}/`) {
-      return Response.json({
-        kind: "APIResourceList",
-        apiVersion: "v1",
-        groupVersion: DW_API_VERSION,
-        resources: [
-          {
-            name: DW_RESOURCE,
-            singularName: "dynamicworker",
-            namespaced: false,
-            kind: DW_KIND,
-            verbs: ["create", "delete", "get", "list", "update"],
-          },
-          {
-            name: `${DW_RESOURCE}/run`,
-            singularName: "",
-            namespaced: false,
-            kind: DW_KIND,
-            verbs: ["create"],
-          },
-          {
-            name: `${DW_RESOURCE}/status`,
-            singularName: "",
-            namespaced: false,
-            kind: DW_KIND,
-            verbs: ["get"],
-          },
-        ],
-      });
+      return dwDiscoveryResources();
     }
     if (url.pathname === `/apis/${DW_GROUP}` || url.pathname === `/apis/${DW_GROUP}/`) {
-      return Response.json({
-        kind: "APIGroup",
-        apiVersion: "v1",
-        name: DW_GROUP,
-        versions: [{ groupVersion: DW_API_VERSION, version: DW_VERSION }],
-        preferredVersion: { groupVersion: DW_API_VERSION, version: DW_VERSION },
-      });
+      return dwDiscoveryGroup();
+    }
+
+    // HTTP trigger dispatch
+    if (url.pathname.startsWith("/trigger/")) {
+      return handleHTTPTrigger(req, env, ctx, url);
     }
 
     // Debug: log auth header for supervisor requests
