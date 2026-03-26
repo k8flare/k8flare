@@ -16,6 +16,15 @@
   },
   // K3S_TOKEN is set via: npx wrangler secret put K3S_TOKEN < .secrets/token
   // For local dev, wrangler dev reads from .dev.vars file
+  "worker_loaders": [
+    {
+      "binding": "LOADER"
+    }
+  ],
+  "observability": {
+    "enabled": true,
+    "head_sampling_rate": 1
+  },
   "vpc_services": [
     {
       "binding": "KUBELET_VPC",

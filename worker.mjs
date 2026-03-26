@@ -453,6 +453,76 @@ async function handleExecAttach(req, env, url, namespace, podName, container, su
 }
 
 /**
+ * Execute custom logic in a sandboxed Dynamic Worker.
+ *
+ * Request body:
+ *   code:  ES module string. Must export default { async run(input) { ... } }
+ *   input: JSON-serializable argument passed to run()
+ *   id:    Optional stable ID for caching the worker across requests
+ *   allowNetwork: Optional boolean to allow outbound fetch (default: false)
+ */
+async function handleExecute(req, env, ctx) {
+  const token = env.K3S_TOKEN || "k3s-on-cloudflare-token";
+  const authHeader = req.headers.get("Authorization") || "";
+  if (!authHeader.includes(token)) {
+    return new Response(JSON.stringify({ error: "Unauthorized" }), {
+      status: 401,
+      headers: { "Content-Type": "application/json" },
+    });
+  }
+
+  let body;
+  try {
+    body = await req.json();
+  } catch {
+    return Response.json({ error: "invalid JSON body" }, { status: 400 });
+  }
+
+  if (!body.code || typeof body.code !== "string") {
+    return Response.json({ error: "code is required (string)" }, { status: 400 });
+  }
+
+  const wrappedCode = `
+    export default {
+      async fetch(request, env) {
+        const input = await request.json();
+        const userModule = await import("./user.js");
+        const result = await userModule.default.run(input);
+        return Response.json({ ok: true, result });
+      }
+    };
+  `;
+
+  const workerCode = {
+    compatibilityDate: "2026-03-24",
+    mainModule: "index.js",
+    modules: {
+      "index.js": wrappedCode,
+      "user.js": body.code,
+    },
+    globalOutbound: body.allowNetwork ? undefined : null,
+  };
+
+  try {
+    const worker = body.id
+      ? env.LOADER.get(body.id, () => workerCode)
+      : env.LOADER.load(workerCode);
+
+    const inputReq = new Request("http://internal/run", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body.input ?? {}),
+    });
+
+    const response = await worker.getEntrypoint().fetch(inputReq);
+    const result = await response.json();
+    return Response.json(result);
+  } catch (err) {
+    return Response.json({ ok: false, error: err.message || String(err) }, { status: 500 });
+  }
+}
+
+/**
  * Stub handler for /v1-k3s/connect (remotedialer tunnel).
  *
  * The k3s agent expects this WebSocket endpoint to exist. In a standard k3s
@@ -515,6 +585,11 @@ export default {
     // keeps the connection alive so the agent completes its bootstrap.
     if (url.pathname === "/v1-k3s/connect") {
       return handleRemotedialConnect(req, env);
+    }
+
+    // Dynamic Worker execution endpoint
+    if (url.pathname === "/execute" && req.method === "POST") {
+      return handleExecute(req, env, ctx);
     }
 
     // Debug: log auth header for supervisor requests
