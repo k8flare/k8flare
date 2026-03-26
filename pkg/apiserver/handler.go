@@ -90,6 +90,8 @@ func HandleAPI(w http.ResponseWriter, r *http.Request, stores map[string]*Resour
 			return
 		}
 
+		ApplyDefaults(rObj)
+
 		obj, err := store.Create(ctx, namespace, rObj)
 		if err != nil {
 			writeResourceError(w, err, resource, name)
@@ -353,6 +355,8 @@ func HandleGroupAPI(w http.ResponseWriter, r *http.Request, stores map[string]*R
 			writeStatusError(w, http.StatusBadRequest, "BadRequest", "failed to decode request body: "+err.Error())
 			return
 		}
+
+		ApplyDefaults(rObj)
 
 		obj, err := store.Create(ctx, namespace, rObj)
 		if err != nil {
