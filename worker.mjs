@@ -1217,11 +1217,6 @@ export default {
       return handleHTTPTrigger(req, env, ctx, url);
     }
 
-    // Debug: log auth header for supervisor requests
-    if (url.pathname.startsWith("/v1-k3s/")) {
-      console.log(`[DEBUG] ${req.method} ${url.pathname} Auth: ${req.headers.get("Authorization") || "NONE"}`);
-    }
-
     // All other requests go to Go WASM handler.
     // For /apis, inject our custom group into the response.
     const goResp = await goWorker.fetch(req, env, ctx);
