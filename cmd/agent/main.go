@@ -14,7 +14,7 @@ import (
 	"sync"
 	"syscall"
 
-	"github.com/k2wanko/k3s-on-cloudflare/pkg/cacert"
+	"github.com/k2wanko/k8flare/pkg/cacert"
 	"github.com/k3s-io/k3s/pkg/agent"
 	"github.com/k3s-io/k3s/pkg/cli/cmds"
 	_ "github.com/k3s-io/k3s/pkg/executor/embed" // registers the embedded executor
@@ -57,7 +57,7 @@ func prepareK3sDataDir(dataDir string) error {
 }
 
 func main() {
-	serverURL := flag.String("server", "", "Control plane URL (e.g., https://k3s.kooffice.workers.dev)")
+	serverURL := flag.String("server", "", "Control plane URL (e.g., https://your-k8flare.workers.dev)")
 	token := flag.String("token", os.Getenv("K3S_TOKEN"), "Cluster token")
 	nodeName := flag.String("node-name", "", "Node name (default: hostname)")
 	dataDir := flag.String("data-dir", "/var/lib/rancher/k3s", "Data directory")

@@ -73,7 +73,7 @@ func setupWranglerDev(t *testing.T) *kubernetes.Clientset {
 		var err error
 		testClient, err = kubernetes.NewForConfig(&rest.Config{
 			Host:        fmt.Sprintf("http://127.0.0.1:%d", testPort),
-			BearerToken: "k3s-on-cloudflare-token",
+			BearerToken: "k8flare-dev-token",
 		})
 		if err != nil {
 			t.Fatalf("Failed to create client: %v", err)
@@ -704,7 +704,7 @@ func TestSupervisorConfig(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewRequest: %v", err)
 	}
-	req.SetBasicAuth("node", "k3s-on-cloudflare-token")
+	req.SetBasicAuth("node", "k8flare-dev-token")
 
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
@@ -780,7 +780,7 @@ func TestSupervisorCertSigning(t *testing.T) {
 		if err != nil {
 			t.Fatalf("NewRequest: %v", err)
 		}
-		req.SetBasicAuth("node", "k3s-on-cloudflare-token")
+		req.SetBasicAuth("node", "k8flare-dev-token")
 		req.Header.Set("K3s-Node-Name", "test-node")
 		req.Header.Set("K3s-Node-Password", "test-password-123")
 		req.Header.Set("K3s-Node-IP", "192.168.1.100")
@@ -848,7 +848,7 @@ func TestSupervisorCertSigning(t *testing.T) {
 		if err != nil {
 			t.Fatalf("NewRequest: %v", err)
 		}
-		req.SetBasicAuth("node", "k3s-on-cloudflare-token")
+		req.SetBasicAuth("node", "k8flare-dev-token")
 		req.Header.Set("K3s-Node-Name", "test-node")
 		req.Header.Set("K3s-Node-Password", "test-password-123")
 		req.Header.Set("K3s-Node-IP", "192.168.1.100")
@@ -903,7 +903,7 @@ func TestSupervisorCertSigning(t *testing.T) {
 		if err != nil {
 			t.Fatalf("NewRequest: %v", err)
 		}
-		req.SetBasicAuth("node", "k3s-on-cloudflare-token")
+		req.SetBasicAuth("node", "k8flare-dev-token")
 
 		resp, err := http.DefaultClient.Do(req)
 		if err != nil {
@@ -946,7 +946,7 @@ func TestSupervisorAPIServers(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewRequest: %v", err)
 	}
-	req.SetBasicAuth("node", "k3s-on-cloudflare-token")
+	req.SetBasicAuth("node", "k8flare-dev-token")
 
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
@@ -979,7 +979,7 @@ func TestSupervisorReadyz(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewRequest: %v", err)
 	}
-	req.SetBasicAuth("node", "k3s-on-cloudflare-token")
+	req.SetBasicAuth("node", "k8flare-dev-token")
 
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
@@ -1009,7 +1009,7 @@ func TestBasicAuth(t *testing.T) {
 	basicClient, err := kubernetes.NewForConfig(&rest.Config{
 		Host:     fmt.Sprintf("http://127.0.0.1:%d", testPort),
 		Username: "node",
-		Password: "k3s-on-cloudflare-token",
+		Password: "k8flare-dev-token",
 	})
 	if err != nil {
 		t.Fatalf("NewForConfig with basic auth: %v", err)

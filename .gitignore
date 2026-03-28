@@ -1,9 +1,7 @@
-build/
 node_modules/
-.wrangler/
-.secrets/
+build/
+dist/
 .dev.vars
+*.wasm
+.wrangler/
 bin/
-kubeconfig.yaml
-.claude/
-k3s-on-cloudflare

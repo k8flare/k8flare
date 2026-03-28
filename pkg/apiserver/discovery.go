@@ -198,7 +198,7 @@ func RegisterDiscovery(mux *http.ServeMux, resources []APIResource) {
 		writeJSON(w, http.StatusOK, versionInfo{
 			Major:        "1",
 			Minor:        "34",
-			GitVersion:   "v1.34.0+k3s-on-cloudflare",
+			GitVersion:   "v0.1.0+k8flare",
 			GitCommit:    "",
 			GitTreeState: "clean",
 			BuildDate:    "2026-03-25T00:00:00Z",

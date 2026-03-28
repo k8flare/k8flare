@@ -1,4 +1,4 @@
-module github.com/k2wanko/k3s-on-cloudflare
+module github.com/k2wanko/k8flare
 
 go 1.26.1
 

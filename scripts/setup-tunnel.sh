@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Cloudflare Tunnel + VPC Service Setup for k3s-on-cloudflare
+# Cloudflare Tunnel + VPC Service Setup for k8flare
 #
 # This script sets up the infrastructure needed for Workers to communicate
 # with kubelet via Cloudflare Tunnel and Workers VPC Service binding.
@@ -30,7 +30,7 @@ set -euo pipefail
 #   - CLOUDFLARE_API_TOKEN env var set (for wrangler and cloudflared)
 #
 # Usage:
-#   export CLOUDFLARE_ACCOUNT_ID=ed17c5c18eb6052e70234ec181709fba
+#   export CLOUDFLARE_ACCOUNT_ID=<YOUR_ACCOUNT_ID>
 #   export NODE_INTERNAL_IP=192.168.1.100
 #   ./scripts/setup-tunnel.sh
 #
@@ -39,7 +39,7 @@ set -euo pipefail
 
 # --- Configuration ---
 
-ACCOUNT_ID="${CLOUDFLARE_ACCOUNT_ID:-ed17c5c18eb6052e70234ec181709fba}"
+ACCOUNT_ID="${CLOUDFLARE_ACCOUNT_ID:-<YOUR_ACCOUNT_ID>}"
 TUNNEL_NAME="${TUNNEL_NAME:-k3s-kubelet}"
 SERVICE_NAME="${SERVICE_NAME:-kubelet-vpc}"
 KUBELET_PORT="${KUBELET_PORT:-10250}"
@@ -310,11 +310,11 @@ echo "2. Verify the tunnel is connected:"
 echo "   cloudflared tunnel info ${TUNNEL_NAME}"
 echo ""
 echo "3. Test kubelet connectivity (pod logs):"
-echo "   kubectl logs <pod-name> --server=https://k3s.kooffice.workers.dev"
+echo "   kubectl logs <pod-name> --server=https://your-k8flare.workers.dev"
 echo ""
 echo "4. If using curl directly:"
 echo '   curl -H "Authorization: Bearer $K3S_TOKEN" \'
-echo "     https://k3s.kooffice.workers.dev/api/v1/namespaces/default/pods/<pod>/log"
+echo "     https://your-k8flare.workers.dev/api/v1/namespaces/default/pods/<pod>/log"
 echo ""
 
 # ============================================================

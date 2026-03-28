@@ -5,7 +5,7 @@ package main
 import (
 	"net/http"
 
-	"github.com/k2wanko/k3s-on-cloudflare/pkg/apiserver"
+	"github.com/k2wanko/k8flare/pkg/apiserver"
 	"github.com/syumai/workers"
 	"github.com/syumai/workers/cloudflare"
 )
@@ -20,7 +20,7 @@ func getToken() string {
 	}
 	t := cloudflare.Getenv("K3S_TOKEN")
 	if t == "" {
-		t = "k3s-on-cloudflare-token" // fallback for dev
+		t = "k8flare-dev-token" // fallback for dev
 	}
 	cachedToken = t
 	return t
@@ -29,7 +29,7 @@ func getToken() string {
 func main() {
 	mux := http.NewServeMux()
 
-	serverURL := "https://k3s.kooffice.workers.dev"
+	serverURL := ""
 
 	doFetch := func(req *http.Request) (*http.Response, error) {
 		ns, err := cloudflare.NewDurableObjectNamespace("KINE_STORE")
