@@ -22,6 +22,7 @@ async function addonsWorker(env: Env): Promise<Fetcher> {
   return loadWasmWorker(env.LOADER, env.ASSETS, "addons", {
     APISERVER: env.APISERVER,
     API_TOKEN: await componentToken(env, "addons"),
+    CLUSTER_DOMAIN: env.CLUSTER_DOMAIN,
     DISABLE: env.DISABLE,
     OUTBOUND: env.OUTBOUND,
   }, env.APISERVER);

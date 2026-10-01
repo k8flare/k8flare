@@ -24,6 +24,9 @@ import (
 )
 
 func main() {
+	if clusterDomain := bridge.Getenv("CLUSTER_DOMAIN"); clusterDomain != "" {
+		workloads.ClusterServer = "https://api." + clusterDomain
+	}
 	cfg := &rest.Config{
 		Host:          "https://k8flare.internal",
 		BearerToken:   bridge.Getenv("API_TOKEN"),

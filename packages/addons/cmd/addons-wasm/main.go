@@ -5,9 +5,11 @@ package main
 import (
 	"encoding/json"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/k8flare/k8flare/packages/addons"
+	"github.com/k8flare/k8flare/packages/apiserver-supervisor"
 	"github.com/k8flare/k8flare/packages/helm"
 	bridge "github.com/k8flare/k8flare/packages/worker-bridge"
 	"helm.sh/helm/v3/pkg/chartutil"
@@ -26,6 +28,9 @@ func main() {
 		Burst:         2000,
 		Transport:     bridge.BindingTransport{Name: "APISERVER"},
 		ContentConfig: rest.ContentConfig{AcceptContentTypes: "application/json", ContentType: "application/json"},
+	}
+	if clusterDomain := bridge.Getenv("CLUSTER_DOMAIN"); clusterDomain != "" {
+		supervisor.ClusterDomain = clusterDomain
 	}
 	cfg = rest.AddUserAgent(cfg, "deploy")
 	client, err := dynamic.NewForConfig(cfg)
