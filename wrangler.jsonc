@@ -38,6 +38,7 @@
     "R2_ACCOUNT_ID": "ed17c5c18eb6052e70234ec181709fba",
     "R2_BUCKET": "k8flare-pods",
     "CLOUDFLARE_ACCOUNT_ID": "ed17c5c18eb6052e70234ec181709fba",
+    "OTEL_ENDPOINT": "",
   },
   "r2_buckets": [
     { "binding": "PODS_R2", "bucket_name": "k8flare-pods" },
