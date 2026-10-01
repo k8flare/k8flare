@@ -10,6 +10,7 @@ import { bytesOf, sendBinary, sendLog } from "./podstream.ts";
 import type { NodeTunnel } from "@k8flare/node-tunnel";
 import { servePodStream } from "./podkubelet/streams.ts";
 import { VIRTUAL_NODE } from "./podkubelet/spec.ts";
+import { Span, Trace } from "./otel.ts";
 
 export { Cluster } from "@k8flare/cluster-store";
 export { NodeTunnel } from "@k8flare/node-tunnel";
@@ -25,7 +26,6 @@ export { Storage } from "./storage.ts";
 export { NodeTunnels } from "./nodetunnel.ts";
 export { Admission } from "./admission.ts";
 export { AttachDetach } from "./attachdetach.ts";
-export { HorizontalPodAutoscaler } from "./hpactrl.ts";
 export { Hooks } from "./hooks.ts";
 export { Outbound } from "./outbound.ts";
 export { Metrics };
@@ -50,6 +50,37 @@ function withAuthorization(request: Request, extra?: Headers): Headers {
   if (auth) headers.set("Authorization", auth);
   extra?.forEach((value, key) => headers.set(key, value));
   return headers;
+}
+
+function parseRequestRoute(path: string): { group?: string; version?: string; resource?: string; namespace?: string; name?: string; subresource?: string } {
+  const parts = path.trim().split("/").filter((p) => p.length > 0);
+  if (parts.length < 3) return {};
+  const [prefix, ...rest] = parts;
+  if (prefix !== "api" && prefix !== "apis") return {};
+
+  let group = "";
+  let version = "";
+  let resource = "";
+  let name = "";
+  let subresource = "";
+
+  if (prefix === "api") {
+    [version, ...rest] = rest;
+  } else {
+    [group, version, ...rest] = rest;
+  }
+
+  let namespace = "";
+  if (rest.length > 0 && rest[0] === "namespaces" && rest.length > 1) {
+    namespace = rest[2];
+    rest.splice(0, 3);
+  }
+
+  if (rest.length > 0) resource = rest[0];
+  if (rest.length > 1) name = rest[1];
+  if (rest.length > 2) subresource = rest[2];
+
+  return { group, version, resource, namespace: namespace || undefined, name: name || undefined, subresource: subresource || undefined };
 }
 
 async function acceptTunnel(request: Request, env: Env): Promise<Response> {
@@ -106,167 +137,192 @@ function asAPIRequest(request: Request): Request {
   return new Request(request.url, { method: request.method, headers });
 }
 
-const socketPollIntervalMs = 200;
-let socketsPolledAt = 0;
-
-async function letSocketsBePolled(): Promise<void> {
-  if (Date.now() - socketsPolledAt < socketPollIntervalMs) return;
-  await new Promise((resolve) => setTimeout(resolve, 0));
-  socketsPolledAt = Date.now();
-}
-
 export default {
   async fetch(incoming: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
     const request = withClientCert(incoming);
-    const { pathname: path, hostname } = new URL(request.url);
-    if (hostname === "k8flare.internal") await letSocketsBePolled();
-    else socketsPolledAt = Date.now();
-    console.log(`front iso=${isolateId()} ${request.method} ${path}`);
-    if (path === "/v1-k3s/connect") return acceptTunnel(request, env);
-    if (path === "/stats" && await isAdmin(request, env)) {
-      return clusterStub(env).fetch("https://cluster.internal/stats");
+    const path = new URL(request.url).pathname;
+    const method = request.method;
+    console.log(`front iso=${isolateId()} ${method} ${path}`);
+
+    const trace = Trace.start(env, "control-plane");
+    const routeInfo = parseRequestRoute(path);
+    let spanName = `${method} ${path}`;
+    if (routeInfo.resource) {
+      const parts = [routeInfo.version];
+      if (routeInfo.group) parts.unshift(routeInfo.group);
+      parts.push(routeInfo.resource);
+      if (routeInfo.name) parts.push("{name}");
+      if (routeInfo.subresource) parts.push(routeInfo.subresource);
+      spanName = `${method} /${parts.join("/")}`;
     }
-    if (path === "/vpc" && await isAdmin(request, env)) {
-      const { vpcConnectAvailable } = await import("./vpc.ts");
-      return Response.json({ vpc: await vpcConnectAvailable(env), tunnel: "nodetunnel" });
-    }
-    if (path === "/snapshot" && request.method === "POST" && await isAdmin(request, env)) {
-      return clusterStub(env).fetch(new Request("https://cluster.internal/snapshot", { method: "POST" }));
-    }
-    if (path === "/restore" && request.method === "POST" && await isAdmin(request, env)) {
-      const stub = clusterStub(env);
-      const prepared = await stub.fetch(new Request(`https://cluster.internal/restore${new URL(request.url).search}`, { method: "POST" }));
-      if (!prepared.ok) return prepared;
-      try {
-        await stub.fetch(new Request("https://cluster.internal/restore/apply", { method: "POST" }));
-      } catch {}
-      return prepared;
-    }
-    if (isNonWebSocketUpgrade(request)) {
-      return refuseUpgradeAfterAdmission(() => {
-        const headers = new Headers(request.headers);
-        headers.delete("Upgrade");
-        headers.delete("Connection");
-        headers.set("X-K8flare-Stream-Locate", "1");
-        return apiserverFetch(env, new Request(request.url, { method: request.method, headers }));
-      });
-    }
-    if ((request.headers.get("Upgrade") || "").toLowerCase() === "websocket" && isStreamPath(path)) {
-      const headers = new Headers(request.headers);
-      headers.set("X-K8flare-Stream-Locate", "1");
-      const located = await apiserverFetch(env, new Request(request, { headers }));
-      if (!located.ok) return located;
-      const loc = (await located.json()) as { node?: string; url?: string; protocol?: string; transport?: string };
-      console.log(`stream path=${path}`);
-      if (loc.node === VIRTUAL_NODE && loc.url) return servePodStream(env, ctx, { url: loc.url, protocol: loc.protocol });
-      const pair = new WebSocketPair();
-      const server = pair[1];
-      server.accept();
-      const early: Uint8Array[] = [];
-      let sink: WebSocket | null = null;
-      server.addEventListener("message", (ev) => {
-        void bytesOf(ev.data).then((bytes) => {
-          console.log(`stream-msg ${bytes.byteLength} sink=${sink ? 1 : 0} t=${typeof ev.data}`);
-          if (bytes.byteLength === 0) return;
-          if (sink) sendBinary(sink, bytes);
-          else early.push(bytes);
+    const span = trace.root(spanName, request.headers.get("traceparent") ?? undefined, {
+      "http.request.method": method,
+      "k8s.verb": method,
+      "k8s.resource": routeInfo.resource ?? "",
+      "k8s.namespace": routeInfo.namespace ?? "",
+      "user_agent.original": request.headers.get("User-Agent") ?? "",
+    });
+    const startedAt = Date.now();
+    const cleanup = (res: Response) => {
+      span.end({ "http.status_code": res.status, "http.response.status_code": res.status, "http.server.request.duration": Date.now() - startedAt });
+      ctx.waitUntil(trace.flush());
+      return res;
+    };
+    const doFetch = async (): Promise<Response> => {
+      if (path === "/v1-k3s/connect") return acceptTunnel(request, env);
+      if (path === "/stats" && await isAdmin(request, env)) {
+        return clusterStub(env).fetch("https://cluster.internal/stats");
+      }
+      if (path === "/vpc" && await isAdmin(request, env)) {
+        const { vpcConnectAvailable } = await import("./vpc.ts");
+        return Response.json({ vpc: await vpcConnectAvailable(env), tunnel: "nodetunnel" });
+      }
+      if (path === "/snapshot" && request.method === "POST" && await isAdmin(request, env)) {
+        return clusterStub(env).fetch(new Request("https://cluster.internal/snapshot", { method: "POST" }));
+      }
+      if (path === "/restore" && request.method === "POST" && await isAdmin(request, env)) {
+        const stub = clusterStub(env);
+        const prepared = await stub.fetch(new Request(`https://cluster.internal/restore${new URL(request.url).search}`, { method: "POST" }));
+        if (!prepared.ok) return prepared;
+        try {
+          await stub.fetch(new Request("https://cluster.internal/restore/apply", { method: "POST" }));
+        } catch {}
+        return prepared;
+      }
+      if (isNonWebSocketUpgrade(request)) {
+        return refuseUpgradeAfterAdmission(() => {
+          const headers = new Headers(request.headers);
+          headers.delete("Upgrade");
+          headers.delete("Connection");
+          headers.set("X-K8flare-Stream-Locate", "1");
+          return apiserverFetch(env, new Request(request.url, { method: request.method, headers }));
         });
-      });
-      ctx.waitUntil((async () => {
-        if (!loc.url || !loc.node) {
-          try {
-            server.close(1008, "pod is not scheduled");
-          } catch {}
-          return;
-        }
-        const dest = new URL(loc.url);
-        const node = loc.node;
-        if (!node) {
-          try {
-            server.close(1008, "pod is not scheduled");
-          } catch {}
-          return;
-        }
-        const headers = new Headers();
-        if (loc.transport === "http") {
-          // The kubelet serves logs as an ordinary read, so fetch the body and
-          // relay it one way rather than dialling a socket that never opens.
+      }
+      if ((request.headers.get("Upgrade") || "").toLowerCase() === "websocket" && isStreamPath(path)) {
+        const headers = new Headers(request.headers);
+        headers.set("X-K8flare-Stream-Locate", "1");
+        const located = await apiserverFetch(env, new Request(request, { headers }));
+        if (!located.ok) return located;
+        const loc = (await located.json()) as { node?: string; url?: string; protocol?: string; transport?: string };
+        console.log(`stream path=${path}`);
+        if (loc.node === VIRTUAL_NODE && loc.url) return servePodStream(env, ctx, { url: loc.url, protocol: loc.protocol });
+        const pair = new WebSocketPair();
+        const server = pair[1];
+        server.accept();
+        const early: Uint8Array[] = [];
+        let sink: WebSocket | null = null;
+        server.addEventListener("message", (ev) => {
+          void bytesOf(ev.data).then((bytes) => {
+            console.log(`stream-msg ${bytes.byteLength} sink=${sink ? 1 : 0} t=${typeof ev.data}`);
+            if (bytes.byteLength === 0) return;
+            if (sink) sendBinary(sink, bytes);
+            else early.push(bytes);
+          });
+        });
+        ctx.waitUntil((async () => {
+          if (!loc.url || !loc.node) {
+            try {
+              server.close(1008, "pod is not scheduled");
+            } catch {}
+            return;
+          }
+          const dest = new URL(loc.url);
+          const node = loc.node;
+          if (!node) {
+            try {
+              server.close(1008, "pod is not scheduled");
+            } catch {}
+            return;
+          }
+          const headers = new Headers();
+          const auth = request.headers.get("Authorization");
+          if (auth) headers.set("Authorization", auth);
+          if (loc.transport === "http") {
+            try {
+              const stub = env.NODE_TUNNEL.get(env.NODE_TUNNEL.idFromName(tunnelName(env, node))) as DurableObjectStub<NodeTunnel>;
+              const resp = await stub.fetch(dest.toString(), { headers });
+              if (!resp.ok || !resp.body) {
+                server.close(resp.ok ? 1011 : 1008, `logs ${resp.status}`);
+                return;
+              }
+              const reader = resp.body.getReader();
+              for (;;) {
+                const { done, value } = await reader.read();
+                if (done) break;
+                if (value) sendLog(server, loc.protocol ?? "", value);
+              }
+              server.close(1000, "done");
+            } catch (err) {
+              try {
+                server.close(1011, String(err).slice(0, 120));
+              } catch {}
+            }
+            return;
+          }
+          headers.set("Upgrade", "websocket");
+          headers.set("Connection", "Upgrade");
+          if (loc.protocol) headers.set("Sec-WebSocket-Protocol", loc.protocol);
+          if (dest.search) headers.set("X-Stream-Query", dest.search.slice(1));
+          console.log(`stream in ${new URL(request.url).pathname}${new URL(request.url).search} tunnel ${dest.pathname} q=${dest.search.length}`);
           try {
             const stub = env.NODE_TUNNEL.get(env.NODE_TUNNEL.idFromName(tunnelName(env, node))) as DurableObjectStub<NodeTunnel>;
-            const resp = await stub.fetch(dest.toString(), { headers });
-            if (!resp.ok || !resp.body) {
-              server.close(resp.ok ? 1011 : 1008, `logs ${resp.status}`);
+            const upstreamResp = await stub.fetch(dest.toString(), { headers });
+            const upstream = upstreamResp.webSocket;
+            if (!upstream) {
+              try {
+                server.close(1011, "no upstream socket");
+              } catch {}
               return;
             }
-            const reader = resp.body.getReader();
-            for (;;) {
-              const { done, value } = await reader.read();
-              if (done) break;
-              if (value) sendLog(server, loc.protocol ?? "", value);
-            }
-            server.close(1000, "done");
+            upstream.accept();
+            sink = upstream;
+            for (const bytes of early.splice(0)) sendBinary(upstream, bytes);
+            upstream.addEventListener("message", (ev) => {
+              void bytesOf(ev.data).then((bytes) => {
+                if (bytes.byteLength === 0) return;
+                sendBinary(server, bytes);
+              });
+            });
+            await new Promise<void>((resolve) => {
+              const finish = () => resolve();
+              upstream.addEventListener("close", (ev) => {
+                try {
+                  server.close(ev.code || 1000, ev.reason || "done");
+                } catch {}
+                finish();
+              });
+              upstream.addEventListener("error", () => {
+                try {
+                  server.close(1011, "upstream error");
+                } catch {}
+                finish();
+              });
+              server.addEventListener("close", () => {
+                try {
+                  upstream.close(1000, "done");
+                } catch {}
+                finish();
+              });
+              server.addEventListener("error", finish);
+            });
           } catch (err) {
             try {
               server.close(1011, String(err).slice(0, 120));
             } catch {}
           }
-          return;
-        }
-        headers.set("Upgrade", "websocket");
-        headers.set("Connection", "Upgrade");
-        if (loc.protocol) headers.set("Sec-WebSocket-Protocol", loc.protocol);
-        if (dest.search) headers.set("X-Stream-Query", dest.search.slice(1));
-        console.log(`stream in ${new URL(request.url).pathname}${new URL(request.url).search} tunnel ${dest.pathname} q=${dest.search.length}`);
-        try {
-          const stub = env.NODE_TUNNEL.get(env.NODE_TUNNEL.idFromName(tunnelName(env, node))) as DurableObjectStub<NodeTunnel>;
-          const upstreamResp = await stub.fetch(dest.toString(), { headers });
-          const upstream = upstreamResp.webSocket;
-          if (!upstream) {
-            try {
-              server.close(1011, "no upstream socket");
-            } catch {}
-            return;
-          }
-          upstream.accept();
-          sink = upstream;
-          for (const bytes of early.splice(0)) sendBinary(upstream, bytes);
-          upstream.addEventListener("message", (ev) => {
-            void bytesOf(ev.data).then((bytes) => {
-              if (bytes.byteLength === 0) return;
-              sendBinary(server, bytes);
-            });
-          });
-          await new Promise<void>((resolve) => {
-            const finish = () => resolve();
-            upstream.addEventListener("close", (ev) => {
-              try {
-                server.close(ev.code || 1000, ev.reason || "done");
-              } catch {}
-              finish();
-            });
-            upstream.addEventListener("error", () => {
-              try {
-                server.close(1011, "upstream error");
-              } catch {}
-              finish();
-            });
-            server.addEventListener("close", () => {
-              try {
-                upstream.close(1000, "done");
-              } catch {}
-              finish();
-            });
-            server.addEventListener("error", finish);
-          });
-        } catch (err) {
-          try {
-            server.close(1011, String(err).slice(0, 120));
-          } catch {}
-        }
-      })());
-      return streamUpgrade(pair[0], loc.protocol ?? "");
+        })());
+        return streamUpgrade(pair[0], loc.protocol ?? "");
+      }
+      return apiserverFetch(env, asAPIRequest(request));
+    };
+
+    try {
+      return cleanup(await doFetch());
+    } catch (err) {
+      span.end({ "http.status_code": 500 }, err);
+      await trace.flush();
+      throw err;
     }
-    return apiserverFetch(env, asAPIRequest(request));
   },
   async queue(batch: MessageBatch<unknown>, env: Env): Promise<void> {
     await consume(batch as MessageBatch<QueueMessage>, env);

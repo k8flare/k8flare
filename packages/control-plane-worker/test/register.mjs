@@ -25,7 +25,7 @@ globalThis.Go = class {
 };`)}`;
 
 function stubsLoader(parent) {
-  return parent?.includes("/src/podkubelet/") || parent?.includes("/src/nodes/") || parent?.includes("/node-tunnel/src/") || parent?.endsWith("/src/queues.ts") || parent?.endsWith("/src/metrics.ts");
+  return parent?.includes("/src/podkubelet/") || parent?.includes("/src/nodes/") || parent?.includes("/node-tunnel/src/") || parent?.endsWith("/src/queues.ts") || parent?.endsWith("/src/metrics.ts") || parent?.endsWith("/src/index.ts");
 }
 
 registerHooks({
