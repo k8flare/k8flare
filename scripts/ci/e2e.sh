@@ -276,6 +276,12 @@ up() {
     wait_for "the node proxy" 60 5 node_proxy_ready
   fi
   kubectl --kubeconfig "$KUBECONFIG_PATH" get nodes -o wide
+
+  local node
+  node=$(kubectl --kubeconfig "$KUBECONFIG_PATH" get nodes -o jsonpath='{.items[0].metadata.name}' 2>/dev/null || echo "")
+  if [ -n "$node" ]; then
+    measure_node_cost "$node"
+  fi
 }
 
 sample_resources() {
@@ -283,6 +289,85 @@ sample_resources() {
     echo "resources $(date -u +%H:%M:%S) $(free -m | awk '/^Mem:/ { print "mem_used_mb=" $3 " mem_available_mb=" $7 }') $(df -m / /dev/shm | awk 'NR > 1 { printf "%s_used_mb=%s ", $6, $3 }') $(du -sm "$STATE"/v3/* 2>/dev/null | awk '{ n = split($2, a, "/"); printf "state_%s_mb=%s ", a[n], $1 }') workerd_rss_mb=$(ps -C workerd -o rss= | awk '{ s += $1 } END { print int(s / 1024) }')"
     sleep 60
   done
+}
+
+measure_node_cost() {
+  local node_name=$1
+  local budget_mib=${NODE_PLATFORM_BUDGET_MIB:-600}
+  local has_summary=0 has_procs=0
+  local agent_rss_mib=0 pods_working_set_mib=0 total_mib=0
+
+  {
+    echo "node-cost node=$node_name budget=$budget_mib"
+
+    if ! command -v jq >/dev/null 2>&1; then
+      echo "jq not found"
+      return 0
+    fi
+
+    local node_stats
+    if node_stats=$(kubectl --kubeconfig "$KUBECONFIG_PATH" --request-timeout=15s get --raw "/api/v1/nodes/$node_name/proxy/stats/summary" 2>/dev/null); then
+      has_summary=1
+      {
+        echo "$node_stats" | jq -r '.node.memory.workingSetBytes // 0' | awk '{ printf "node_memory_working_set_bytes=%d\n", $1 }'
+        echo "$node_stats" | jq -r '.pods[] | "\(.podRef.namespace)/\(.podRef.name) \(.memory.workingSetBytes // 0)"' | while read -r pod_ref bytes; do
+          mib=$((bytes / 1024 / 1024))
+          echo "pod_memory_working_set_mib $pod_ref $mib"
+        done
+        echo "$node_stats" | jq -r '.pods[] | "\(.podRef.namespace)/\(.podRef.name)"' | while read -r pod_ref; do
+          if [[ "$pod_ref" == "kube-system/"* ]] && [[ "$pod_ref" != *"coredns"* ]] && [[ "$pod_ref" != *"node-proxy"* ]]; then
+            echo "unexpected_platform_pod $pod_ref"
+          fi
+        done
+      } | tee -a "$LOGS/node-cost.txt" >/dev/null
+    else
+      echo "stats/summary unreachable"
+    fi
+
+    if command -v pgrep >/dev/null 2>&1; then
+      local agent_pid
+      if agent_pid=$(pgrep -f 'k8flare-agent|/bin/k3s' | head -1); then
+        has_procs=1
+        local rss_kb=0
+        if [ -r "/proc/$agent_pid/status" ]; then
+          rss_kb=$(awk '/VmRSS/ { print $2 }' "/proc/$agent_pid/status")
+        fi
+        agent_rss_mib=$((rss_kb / 1024))
+        echo "agent_rss_mib=$agent_rss_mib" | tee -a "$LOGS/node-cost.txt" >/dev/null
+      fi
+    fi
+
+    if [ -n "$GITHUB_STEP_SUMMARY" ] && [ "$has_summary" = 1 ]; then
+      {
+        echo "## Node Platform Cost ($node_name)"
+        echo ""
+        echo "| Metric | Value |"
+        echo "|--------|-------|"
+        if [ "$agent_rss_mib" -gt 0 ]; then
+          echo "| Agent RSS | ${agent_rss_mib} MiB |"
+        fi
+        grep '^pod_memory_working_set_mib' "$LOGS/node-cost.txt" | awk '{ print "| Pod " $2 " | " $3 " MiB |" }'
+        grep '^unexpected_platform_pod' "$LOGS/node-cost.txt" | awk '{ print "| Unexpected | " $2 " |" }'
+      } >> "$GITHUB_STEP_SUMMARY"
+    fi
+
+    if [ "$has_summary" = 1 ]; then
+      pods_working_set_mib=$(grep '^pod_memory_working_set_mib' "$LOGS/node-cost.txt" | awk '{ s += $3 } END { print int(s) }')
+      if [ -z "$pods_working_set_mib" ]; then
+        pods_working_set_mib=0
+      fi
+      echo "total_pods_working_set_mib=$pods_working_set_mib" | tee -a "$LOGS/node-cost.txt" >/dev/null
+      if [ "$has_procs" = 1 ] && [ "$agent_rss_mib" -gt 0 ]; then
+        total_mib=$((agent_rss_mib + pods_working_set_mib))
+        echo "total_platform_cost_mib=$total_mib" | tee -a "$LOGS/node-cost.txt" >/dev/null
+        if [ "$total_mib" -gt "$budget_mib" ]; then
+          echo "platform cost $total_mib MiB exceeds budget $budget_mib MiB" >&2
+          return 1
+        fi
+      fi
+    fi
+  } 2>&1 | tee -a "$LOGS/node-cost.txt"
+  return 0
 }
 
 run_e2e() {
