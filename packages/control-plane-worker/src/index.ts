@@ -10,6 +10,7 @@ import { bytesOf, sendBinary, sendLog } from "./podstream.ts";
 import type { NodeTunnel } from "@k8flare/node-tunnel";
 import { servePodStream } from "./podkubelet/streams.ts";
 import { VIRTUAL_NODE } from "./podkubelet/spec.ts";
+import { buildLoginConfig } from "./loginconfig.ts";
 
 export { Cluster } from "@k8flare/cluster-store";
 export { NodeTunnel } from "@k8flare/node-tunnel";
@@ -123,6 +124,9 @@ export default {
     else socketsPolledAt = Date.now();
     console.log(`front iso=${isolateId()} ${request.method} ${path}`);
     if (path === "/v1-k3s/connect") return acceptTunnel(request, env);
+    if (path === "/k8flare/login-config" && request.method === "GET") {
+      return buildLoginConfig(env);
+    }
     if (path === "/stats" && await isAdmin(request, env)) {
       return clusterStub(env).fetch("https://cluster.internal/stats");
     }
