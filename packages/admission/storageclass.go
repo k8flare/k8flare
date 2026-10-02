@@ -10,10 +10,9 @@ import (
 )
 
 func applyDefaultStorageClass(ctx context.Context, s *store, req *admit.Request) error {
-	p := setdefault.NewPlugin()
 	f := newStoreInformerFactory(ctx, s)
-	p.SetExternalKubeInformerFactory(f)
-	if err := p.ValidateInitialization(); err != nil {
+	p, err := initUpstreamPlugin(setdefault.Register, setdefault.PluginName, f)
+	if err != nil {
 		return err
 	}
 	return runWithFactory(ctx, p, f, req)
