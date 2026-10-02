@@ -177,9 +177,11 @@ CoreDNS, and the small node API proxy, and nothing else from the platform.
 
 ## Cloudflare features
 
-- **Access sign-in.** `kubectl` authenticates through Cloudflare Access;
-  Access groups map to Kubernetes groups for RBAC. An exec credential
-  plugin can hand `kubectl` the Access application token as its bearer token.
+- **Access sign-in.** Cloudflare Access is the cluster's OpenID Connect
+  issuer: `k8flare login` signs in through the browser, keeps the tokens
+  in the operating system's credential store, and hands `kubectl` a
+  short-lived ID token. Identity provider groups map to Kubernetes groups
+  for RBAC.
 - **Workers as controllers.** Annotate a CRD with
   `k8flare.io/controller: <worker>` and changes to its resources are
   delivered to that Worker, which reconciles through the Kubernetes
