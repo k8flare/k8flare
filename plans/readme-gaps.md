@@ -447,8 +447,18 @@ Decided on 2026-10-01, with the owner:
   `unit.yml`.
 - No exec credential plugin ships; `k8flare` only accepts the Access token
   as a bearer.
-- Traces start in the workloads and queue paths only (`otel.ts`), not per
-  API request, and no config sets `OTEL_ENDPOINT`.
+- Traces of every request and controller pass come from Workers' built-in
+  tracing, which `wrangler.jsonc` enables with head sampling 1 and keeps
+  in the dashboard (`test/observability.test.ts` pins it in `unit.yml`).
+  It traces the fetch, queue, alarm and RPC handlers, so the front's
+  requests, the queue consumers, Durable Object alarms and the entrypoint
+  calls each start a trace; an idle cluster has no invocations and so no
+  traces. Not seen on a deployment: production still runs the 0.1
+  sampling of 1f95571, and Cloudflare does not say whether code inside a
+  Worker Loader worker gets its own spans or only the caller's RPC span.
+  `hpa-worker` and `attachdetach-worker`, when deployed, enable logs only.
+  The spans `otel.ts` builds in the workloads and queue paths are still
+  sent only to `OTEL_ENDPOINT`, which no config sets.
 - The LoadBalancer hostname and the edge proxy origin are fixed to
   `k8flare.com` (see Packaged components).
 
