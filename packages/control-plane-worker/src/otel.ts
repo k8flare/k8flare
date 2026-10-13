@@ -43,14 +43,16 @@ export class Span {
   readonly context: SpanContext;
   private readonly startMs = Date.now();
   private ended = false;
+  private readonly trace: Trace;
+  private readonly name: string;
+  private readonly initial: Record<string, AttrValue> | undefined;
+  private readonly parentSpanId: string | undefined;
 
-  constructor(
-    private readonly trace: Trace,
-    private readonly name: string,
-    parent: SpanContext | undefined,
-    private readonly initial: Record<string, AttrValue> | undefined,
-    private readonly parentSpanId: string | undefined = parent?.spanId,
-  ) {
+  constructor(trace: Trace, name: string, parent: SpanContext | undefined, initial: Record<string, AttrValue> | undefined, parentSpanId: string | undefined = parent?.spanId) {
+    this.trace = trace;
+    this.name = name;
+    this.initial = initial;
+    this.parentSpanId = parentSpanId;
     this.context = { traceId: trace.traceId, spanId: hex(8) };
   }
 
@@ -92,8 +94,12 @@ export class Span {
 export class Trace {
   readonly traceId: string;
   private readonly spans: OTLPSpan[] = [];
+  private readonly endpoint: string | undefined;
+  private readonly service: string;
 
-  private constructor(private readonly endpoint: string | undefined, private readonly service: string, traceId?: string) {
+  private constructor(endpoint: string | undefined, service: string, traceId?: string) {
+    this.endpoint = endpoint;
+    this.service = service;
     this.traceId = traceId ?? hex(16);
   }
 

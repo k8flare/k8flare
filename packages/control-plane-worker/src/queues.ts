@@ -93,7 +93,14 @@ async function cancelDeadlines(env: Env, queues: string[]): Promise<void> {
 }
 
 async function consumeScheduler(batch: MessageBatch<QueueMessage>, env: Env): Promise<void> {
-  const result = await env.SCHEDULER.schedule(batch.messages.map((m) => m.body));
+  const trace = Trace.start(env, "control-plane");
+  const root = trace.root("controller.scheduler", undefined, { "k8flare.queue": "k8flare-scheduler", "k8flare.messages": batch.messages.length });
+  let result: Awaited<ReturnType<typeof env.SCHEDULER.schedule>> = null;
+  try {
+    result = await root.measure(() => env.SCHEDULER.schedule(batch.messages.map((m) => m.body), trace.traceparent(root.context)));
+  } finally {
+    await trace.flush();
+  }
   const follow = await followUp(env, {
     target: "scheduler",
     ok: Boolean(result),
@@ -247,7 +254,14 @@ async function consumeCRDs(batch: MessageBatch<QueueMessage>, env: Env): Promise
 }
 
 async function consumeGC(batch: MessageBatch<QueueMessage>, env: Env): Promise<void> {
-  const result = await env.GC.collect();
+  const trace = Trace.start(env, "control-plane");
+  const root = trace.root("controller.gc", undefined, { "k8flare.queue": "k8flare-gc", "k8flare.messages": batch.messages.length });
+  let result: Awaited<ReturnType<typeof env.GC.collect>> = null;
+  try {
+    result = await root.measure(() => env.GC.collect(trace.traceparent(root.context)));
+  } finally {
+    await trace.flush();
+  }
   if (result) console.log(`gc: items=${result.items} deleted=${result.deleted} patched=${result.patched} pending=${result.pending} failed=${result.failed} remaining=${result.remaining}`);
   await applySends(env, (await followUp(env, {
     target: "gc",
@@ -260,11 +274,15 @@ async function consumeGC(batch: MessageBatch<QueueMessage>, env: Env): Promise<v
 }
 
 async function consumeAccounts(batch: MessageBatch<QueueMessage>, env: Env): Promise<void> {
+  const trace = Trace.start(env, "control-plane");
+  const root = trace.root("controller.namespaces", undefined, { "k8flare.queue": "k8flare-accounts", "k8flare.messages": batch.messages.length });
   let namespaces: Awaited<ReturnType<typeof env.WORKLOADS.namespaces>> = null;
   try {
-    namespaces = await env.WORKLOADS.namespaces(batch.messages.map((m) => m.body));
+    namespaces = await root.measure(() => env.WORKLOADS.namespaces(batch.messages.map((m) => m.body), trace.traceparent(root.context)));
   } catch (err) {
     console.log(`namespaces: delete failed, deferring to follow-up: ${String(err)}`);
+  } finally {
+    await trace.flush();
   }
   if (namespaces) console.log(`namespaces: asked=${namespaces.names?.length ?? 0} terminating=${namespaces.terminating} deleted=${namespaces.deleted} remaining=${namespaces.remaining}`);
   const first = await followUp(env, {
@@ -300,12 +318,21 @@ async function consumeExtensions(batch: MessageBatch<QueueMessage>, env: Env): P
 }
 
 async function consumeLeases(batch: MessageBatch<QueueMessage>, env: Env): Promise<void> {
-  for (const msg of batch.messages) {
-    const body = msg.body;
-    if (body.kind !== "lease-check") continue;
-    const health = await env.WORKLOADS.nodeHealth(body.node);
-    console.log(`lease check: ${body.node} evicted=${health?.evicted} waiting=${health?.waiting}`);
-    await applySends(env, (await followUp(env, { target: "leases", node: body.node, hasResult: Boolean(health), nextMs: health?.nextMs ?? 0, failures: body.failures ?? 0 })).sends);
+  const trace = Trace.start(env, "control-plane");
+  const root = trace.root("controller.leases", undefined, { "k8flare.queue": "k8flare-leases", "k8flare.messages": batch.messages.length });
+  try {
+    await root.measure(async () => {
+      const tp = trace.traceparent(root.context);
+      for (const msg of batch.messages) {
+        const body = msg.body;
+        if (body.kind !== "lease-check") continue;
+        const health = await env.WORKLOADS.nodeHealth(body.node, tp);
+        console.log(`lease check: ${body.node} evicted=${health?.evicted} waiting=${health?.waiting}`);
+        await applySends(env, (await followUp(env, { target: "leases", node: body.node, hasResult: Boolean(health), nextMs: health?.nextMs ?? 0, failures: body.failures ?? 0 })).sends);
+      }
+    });
+  } finally {
+    await trace.flush();
   }
   batch.ackAll();
 }
@@ -362,16 +389,25 @@ async function migrateStorage(env: Env): Promise<{ done: boolean; rewritten: num
 }
 
 async function consumeAddons(batch: MessageBatch<QueueMessage | BucketChange>, env: Env): Promise<void> {
-  const migrateOnly = batch.messages.every((m) => m.body.kind === "retry" && m.body.names?.includes("storage-migrate"));
-  const addonsOK = migrateOnly || (await deployAddons(env));
-  const helm = migrateOnly ? { ok: true, nextMs: 0 } : await reconcileHelm(env);
-  const ok = addonsOK && helm.ok;
-  const migration = await migrateStorage(env);
-  const pending = migration ? migration.pending.length : 0;
-  console.log(`addons: ok=${ok} addons=${addonsOK} helm=${helm.ok} nextMs=${helm.nextMs} storage-migrate rewritten=${migration?.rewritten ?? 0} pending=${pending} msgs=${batch.messages.length}`);
-  const follow = await followUp(env, { target: "addons", ok, pending, migrateFailed: !migration, nextMs: helm.nextMs, skip: migrateOnly, failures: failuresOf(batch.messages) });
-  await applySends(env, follow.sends);
-  await cancelDeadlines(env, follow.cancel ?? []);
+  const trace = Trace.start(env, "control-plane");
+  const root = trace.root("controller.addons", undefined, { "k8flare.queue": "k8flare-addons", "k8flare.messages": batch.messages.length });
+  try {
+    await root.measure(async () => {
+      const tp = trace.traceparent(root.context);
+      const migrateOnly = batch.messages.every((m) => m.body.kind === "retry" && m.body.names?.includes("storage-migrate"));
+      const addonsOK = migrateOnly || (await deployAddons(env, tp));
+      const helm = migrateOnly ? { ok: true, nextMs: 0 } : await reconcileHelm(env, tp);
+      const ok = addonsOK && helm.ok;
+      const migration = await migrateStorage(env);
+      const pending = migration ? migration.pending.length : 0;
+      console.log(`addons: ok=${ok} addons=${addonsOK} helm=${helm.ok} nextMs=${helm.nextMs} storage-migrate rewritten=${migration?.rewritten ?? 0} pending=${pending} msgs=${batch.messages.length}`);
+      const follow = await followUp(env, { target: "addons", ok, pending, migrateFailed: !migration, nextMs: helm.nextMs, skip: migrateOnly, failures: failuresOf(batch.messages) });
+      await applySends(env, follow.sends);
+      await cancelDeadlines(env, follow.cancel ?? []);
+    });
+  } finally {
+    await trace.flush();
+  }
   batch.ackAll();
 }
 

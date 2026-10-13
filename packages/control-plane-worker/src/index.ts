@@ -54,8 +54,9 @@ function withAuthorization(request: Request, extra?: Headers): Headers {
 
 function parseRequestRoute(path: string): { group?: string; version?: string; resource?: string; namespace?: string; name?: string; subresource?: string } {
   const parts = path.trim().split("/").filter((p) => p.length > 0);
-  if (parts.length < 3) return {};
-  const [prefix, ...rest] = parts;
+  if (parts.length < 2) return {};
+  const prefix = parts[0];
+  let rest = parts.slice(1);
   if (prefix !== "api" && prefix !== "apis") return {};
 
   let group = "";
@@ -65,15 +66,18 @@ function parseRequestRoute(path: string): { group?: string; version?: string; re
   let subresource = "";
 
   if (prefix === "api") {
-    [version, ...rest] = rest;
+    version = rest[0] ?? "";
+    rest = rest.slice(1);
   } else {
-    [group, version, ...rest] = rest;
+    group = rest[0] ?? "";
+    version = rest[1] ?? "";
+    rest = rest.slice(2);
   }
 
   let namespace = "";
-  if (rest.length > 0 && rest[0] === "namespaces" && rest.length > 1) {
-    namespace = rest[2];
-    rest.splice(0, 3);
+  if (rest.length > 1 && rest[0] === "namespaces") {
+    namespace = rest[1];
+    rest = rest.slice(2);
   }
 
   if (rest.length > 0) resource = rest[0];
@@ -139,7 +143,7 @@ function asAPIRequest(request: Request): Request {
 
 export default {
   async fetch(incoming: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
-    const request = withClientCert(incoming);
+    let request = withClientCert(incoming);
     const path = new URL(request.url).pathname;
     const method = request.method;
     console.log(`front iso=${isolateId()} ${method} ${path}`);
@@ -162,6 +166,11 @@ export default {
       "k8s.namespace": routeInfo.namespace ?? "",
       "user_agent.original": request.headers.get("User-Agent") ?? "",
     });
+    const headers = new Headers(request.headers);
+    if (!headers.has("traceparent")) {
+      headers.set("traceparent", trace.traceparent(span.context));
+      request = new Request(request, { headers });
+    }
     const startedAt = Date.now();
     const cleanup = (res: Response) => {
       span.end({ "http.status_code": res.status, "http.response.status_code": res.status, "http.server.request.duration": Date.now() - startedAt });
@@ -316,8 +325,9 @@ export default {
       return apiserverFetch(env, asAPIRequest(request));
     };
 
+    const hop = span.child("worker.fetch", { "k8flare.worker": "apiserver" });
     try {
-      return cleanup(await doFetch());
+      return cleanup(await hop.measure(() => doFetch()));
     } catch (err) {
       span.end({ "http.status_code": 500 }, err);
       await trace.flush();

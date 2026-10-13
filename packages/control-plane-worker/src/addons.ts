@@ -1,5 +1,6 @@
 import { loadWasmWorker } from "@k8flare/loader-kit";
 import { componentToken } from "./componenttoken.ts";
+import { Trace } from "./otel.ts";
 
 const DEPLOY_TIMEOUT_MS = 120_000;
 const HELM_TIMEOUT_MS = 300_000;
@@ -27,38 +28,56 @@ async function addonsWorker(env: Env): Promise<Fetcher> {
   }, env.APISERVER);
 }
 
-export async function deployAddons(env: Env): Promise<boolean> {
+export async function deployAddons(env: Env, traceparent?: string): Promise<boolean> {
+  const trace = Trace.start(env, "addons", traceparent);
+  const root = trace.root("addons.deploy", traceparent);
   try {
-    const worker = await addonsWorker(env);
-    const resp = await worker.fetch("https://addons.internal/deploy", {
-      method: "POST",
-      body: JSON.stringify(await userManifests(env.MANIFESTS_R2)),
-      signal: AbortSignal.timeout(DEPLOY_TIMEOUT_MS),
+    return await root.measure(async () => {
+      const worker = await addonsWorker(env);
+      const headers = new Headers();
+      headers.set("traceparent", trace.traceparent(root.context));
+      const resp = await worker.fetch("https://addons.internal/deploy", {
+        method: "POST",
+        headers,
+        body: JSON.stringify(await userManifests(env.MANIFESTS_R2)),
+        signal: AbortSignal.timeout(DEPLOY_TIMEOUT_MS),
+      });
+      const text = await resp.text();
+      if (resp.status !== 200) console.log(`addons: deploy status=${resp.status} ${text.slice(0, 200)}`);
+      return resp.status === 200;
     });
-    const text = await resp.text();
-    if (resp.status !== 200) console.log(`addons: deploy status=${resp.status} ${text.slice(0, 200)}`);
-    return resp.status === 200;
   } catch (err) {
     console.log(`addons: deploy failed: ${String(err)}`);
     return false;
+  } finally {
+    await trace.flush();
   }
 }
 
-export async function reconcileHelm(env: Env): Promise<{ ok: boolean; nextMs: number }> {
+export async function reconcileHelm(env: Env, traceparent?: string): Promise<{ ok: boolean; nextMs: number }> {
+  const trace = Trace.start(env, "addons", traceparent);
+  const root = trace.root("helm.reconcile", traceparent);
   try {
-    const worker = await addonsWorker(env);
-    const resp = await worker.fetch("https://addons.internal/helm", {
-      method: "POST",
-      signal: AbortSignal.timeout(HELM_TIMEOUT_MS),
+    return await root.measure(async () => {
+      const worker = await addonsWorker(env);
+      const headers = new Headers();
+      headers.set("traceparent", trace.traceparent(root.context));
+      const resp = await worker.fetch("https://addons.internal/helm", {
+        method: "POST",
+        headers,
+        signal: AbortSignal.timeout(HELM_TIMEOUT_MS),
+      });
+      const text = await resp.text();
+      if (resp.status !== 200) {
+        console.log(`helm: reconcile status=${resp.status} ${text.slice(0, 200)}`);
+        return { ok: false, nextMs: 0 };
+      }
+      return { ok: true, nextMs: (JSON.parse(text) as { nextMs?: number }).nextMs ?? 0 };
     });
-    const text = await resp.text();
-    if (resp.status !== 200) {
-      console.log(`helm: reconcile status=${resp.status} ${text.slice(0, 200)}`);
-      return { ok: false, nextMs: 0 };
-    }
-    return { ok: true, nextMs: (JSON.parse(text) as { nextMs?: number }).nextMs ?? 0 };
   } catch (err) {
     console.log(`helm: reconcile failed: ${String(err)}`);
     return { ok: false, nextMs: 0 };
+  } finally {
+    await trace.flush();
   }
 }

@@ -1,17 +1,13 @@
 import { registerHooks } from "node:module";
 
 const durableObject = "data:text/javascript,export class DurableObject { constructor(ctx, env) { this.ctx = ctx; this.env = env; } } export class WorkerEntrypoint { constructor(ctx, env) { this.ctx = ctx; this.env = env; } }";
-const loader = "data:text/javascript,export async function apiserverFetch(env, request) { return env.__apiserver(request); }";
+const loader = "data:text/javascript,export async function apiserverFetch(env, request) { return env.__apiserver ? env.__apiserver(request) : new Response(null, { status: 200 }); }";
 const loaderKit = "data:text/javascript,export async function loadWasmWorker(loader, assets, name, env) { return loader.load(name, env); } export function isolateId() { return 'test'; }";
 const emptyWasm = "data:text/javascript,export default new WebAssembly.Module(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0]));";
-
-const otel = `data:text/javascript,${encodeURIComponent(`
-const span = { measure: (fn) => fn(), child: () => span, context: { traceId: "0", spanId: "0" } };
-export class Trace {
-  static start() { return new Trace(); }
-  root() { return span; }
-  async flush() {}
-}`)}`;
+const clusterStore = "data:text/javascript,export class Cluster {}";
+const nodeTunnel = "data:text/javascript,export class NodeTunnel {}";
+const containers = "data:text/javascript,export class Container {}";
+const otelUrl = new URL("../src/otel.ts", import.meta.url).href;
 
 const goStub = `data:text/javascript,${encodeURIComponent(`
 globalThis.Go = class {
@@ -33,7 +29,10 @@ registerHooks({
     if (specifier === "cloudflare:workers") return { url: durableObject, shortCircuit: true };
     if (specifier.endsWith("/loader.ts") && stubsLoader(context.parentURL)) return { url: loader, shortCircuit: true };
     if (specifier === "@k8flare/loader-kit") return { url: loaderKit, shortCircuit: true };
-    if (specifier === "./otel") return { url: otel, shortCircuit: true };
+    if (specifier === "@k8flare/cluster-store") return { url: clusterStore, shortCircuit: true };
+    if (specifier === "@k8flare/node-tunnel") return { url: nodeTunnel, shortCircuit: true };
+    if (specifier === "@cloudflare/containers" || specifier.startsWith("@cloudflare/containers/")) return { url: containers, shortCircuit: true };
+    if (specifier === "./otel" || specifier === "./otel.ts") return { url: otelUrl, shortCircuit: true };
     if (specifier.endsWith("/wasm_exec.js")) return { url: goStub, shortCircuit: true };
     if (specifier.endsWith(".wasm")) return { url: emptyWasm, shortCircuit: true };
     return nextResolve(specifier, context);

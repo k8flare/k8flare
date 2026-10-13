@@ -81,8 +81,14 @@ export class Workloads extends WorkerEntrypoint<Env> {
     }
   }
 
-  async nodeHealth(node: string): Promise<NodeHealthResult | null> {
-    return this.call<NodeHealthResult>(`/nodehealth?node=${encodeURIComponent(node)}`);
+  async nodeHealth(node: string, traceparent?: string): Promise<NodeHealthResult | null> {
+    const trace = Trace.start(this.env, "workloads-rpc", traceparent);
+    const root = trace.root("workloads.nodeHealth", traceparent, { "k8s.node": node });
+    try {
+      return await root.measure(() => this.call<NodeHealthResult>(`/nodehealth?node=${encodeURIComponent(node)}`, undefined, undefined, "workloads", root));
+    } finally {
+      await trace.flush();
+    }
   }
 
   private async call<T>(path: string, timeoutMs = 120_000, body?: string, name = "workloads", parent?: Span): Promise<T | null> {
