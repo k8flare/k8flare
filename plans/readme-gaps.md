@@ -16,6 +16,7 @@ Decided on 2026-10-01, with the owner:
 
 ## What you get
 
+- Request tracing exports an OTLP root span with the Kubernetes route attributes, status and latency when `OTEL_ENDPOINT` is set, with W3C trace context propagated between workers and child spans for internal hops (`worker.fetch`). Every controller pass (workloads, gc, namespaces, scheduler, addons, helm, node checks) produces a span. All deployed Wrangler configs set head sampling rate to 1, and the main Worker enables Logpush (`logpush: true`) for audit records emitted in the `audit.k8s.io/v1` Event format. Unit tests in `packages/control-plane-worker/test/` verify root span attributes, child span trace propagation, absence of secrets, controller pass spans, audit Event line formatting, and Wrangler configs. Full live trace visualization in Workers Traces and Logpush delivery to external destinations require inspection on a live Cloudflare deployment.
 - Upstream validation is not used for admissionregistration. Every
   upstream strategy there imports `pkg/apis/admissionregistration/validation`,
   which links the CEL compiler: the group worker goes from 56.1 MB to
