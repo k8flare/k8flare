@@ -1,9 +1,8 @@
 export const VIRTUAL_NODE = "cloudflare";
 export const DEFAULT_POD_CIDR = "10.42.255.0/24";
 export const INSTANCE_ANNOTATION = "containers.k8flare.com/instance";
-export const IMAGE_ANNOTATION = "containers.k8flare.com/image";
-export const DECLARED_IMAGE_PREFIX = "images/";
-export const CONTAINERS_CA_PATH = "/etc/cloudflare/certs/cloudflare-containers-ca.crt";
+export const CONTAINERS_CA_DIR = "/etc/cloudflare/certs";
+export const CONTAINERS_CA_PATH = `${CONTAINERS_CA_DIR}/cloudflare-containers-ca.crt`;
 export const API_HOST = "kubernetes.default.svc";
 
 export const INITIAL_CRASH_LOOP_BACKOFF_MS = 10_000;
@@ -71,6 +70,11 @@ export interface PodContainer {
   envFrom?: EnvFromSource[];
   ports?: ContainerPort[];
   resources?: { requests?: Record<string, string>; limits?: Record<string, string> };
+  imagePullPolicy?: "Always" | "IfNotPresent" | "Never";
+  workingDir?: string;
+  restartPolicy?: "Always";
+  securityContext?: { runAsUser?: number; runAsGroup?: number; runAsNonRoot?: boolean };
+  volumeMounts?: Array<{ name: string; mountPath: string; readOnly?: boolean; subPath?: string }>;
   livenessProbe?: Probe;
   readinessProbe?: Probe;
   startupProbe?: Probe;
@@ -127,6 +131,7 @@ export interface PodStatus {
   message?: string;
   conditions?: PodCondition[];
   containerStatuses?: ContainerStatus[];
+  initContainerStatuses?: ContainerStatus[];
   podIP?: string;
   podIPs?: Array<{ ip: string }>;
   hostIP?: string;
@@ -149,6 +154,9 @@ export interface Pod {
   };
   spec: {
     containers: PodContainer[];
+    initContainers?: PodContainer[];
+    volumes?: Array<{ name: string; emptyDir?: Record<string, unknown>; [kind: string]: unknown }>;
+    imagePullSecrets?: Array<{ name: string }>;
     restartPolicy?: "Always" | "OnFailure" | "Never";
     nodeName?: string;
     serviceAccountName?: string;
@@ -217,26 +225,12 @@ export function mappingFor(...contexts: Array<Record<string, string>>): (name: s
   };
 }
 
-export function composeEntrypoint(container: PodContainer, image: ImageMeta | undefined, env: Record<string, string>): string[] {
+export function expandCommand(container: PodContainer, env: Record<string, string>): { command: string[]; args: string[] } {
   const mapping = mappingFor(env);
-  const command = (container.command ?? []).map((c) => expand(c, mapping));
-  const args = (container.args ?? []).map((a) => expand(a, mapping));
-  if (command.length > 0) return [...command, ...args];
-  if (!image) throw new Error(`image ${container.image} has no recorded ENTRYPOINT/CMD; set spec.containers[].command`);
-  if (args.length > 0) return [...image.entrypoint, ...args];
-  const entrypoint = [...image.entrypoint, ...image.cmd];
-  if (entrypoint.length === 0) throw new Error(`image ${container.image} declares neither ENTRYPOINT nor CMD; set spec.containers[].command`);
-  return entrypoint;
-}
-
-export function imageEnv(image: ImageMeta | undefined): Record<string, string> {
-  const out: Record<string, string> = {};
-  for (const entry of image?.env ?? []) {
-    const eq = entry.indexOf("=");
-    if (eq <= 0) continue;
-    out[entry.slice(0, eq)] = entry.slice(eq + 1);
-  }
-  return out;
+  return {
+    command: (container.command ?? []).map((c) => expand(c, mapping)),
+    args: (container.args ?? []).map((a) => expand(a, mapping)),
+  };
 }
 
 export interface EnvLookups {
@@ -379,17 +373,6 @@ export function parseInstance(annotation: string | undefined): InstanceSpec | un
     throw new Error(`invalid ${INSTANCE_ANNOTATION}: ${annotation}`);
   }
   return { vcpu: parsed.vcpu, memoryMib: parsed.memoryMib, diskMb: parsed.diskMb };
-}
-
-export interface ImageRef {
-  declared?: string;
-  literal?: string;
-}
-
-export function parseImageRef(annotation: string | undefined, fallback: string): ImageRef {
-  const text = (annotation ?? fallback).trim();
-  if (text.startsWith(DECLARED_IMAGE_PREFIX)) return { declared: text.slice(DECLARED_IMAGE_PREFIX.length) };
-  return { literal: text };
 }
 
 export interface BackoffEntry {
@@ -539,6 +522,18 @@ export function probePort(port: number | string, container: PodContainer): numbe
   throw new Error(`probe port ${port} not found`);
 }
 
+export interface ContainerRun {
+  name: string;
+  image: string;
+  imageID: string;
+  containerID?: string;
+  state: ContainerState;
+  lastState?: ContainerState;
+  restartCount: number;
+  ready: boolean;
+  started: boolean;
+}
+
 export interface RunState {
   phase?: "Succeeded" | "Failed";
   reason?: string;
@@ -546,12 +541,9 @@ export interface RunState {
   podIP?: string;
   hostIP?: string;
   startTime?: string;
-  containerID?: string;
-  state: ContainerState;
-  lastState?: ContainerState;
-  restartCount: number;
-  ready: boolean;
-  started: boolean;
+  initContainers: ContainerRun[];
+  containers: ContainerRun[];
+  initialized: boolean;
   sandboxReady: boolean;
 }
 
@@ -562,27 +554,28 @@ function condition(previous: PodCondition[] | undefined, next: PodCondition, now
   return out;
 }
 
+function hasTerminated(run: ContainerRun): ContainerStateTerminated | undefined {
+  return run.state.terminated ?? (run.state.waiting ? run.lastState?.terminated : undefined);
+}
+
 export function podPhase(pod: Pod, run: RunState): string {
   if (run.phase) return run.phase;
+  if (!run.initialized) return "Pending";
   const policy = pod.spec.restartPolicy ?? "Always";
-  const { state } = run;
-  if (state.running) return "Running";
-  const terminated = state.terminated ?? (state.waiting ? run.lastState?.terminated : undefined);
-  if (!terminated) return "Pending";
+  if (run.containers.some((c) => c.state.running)) return "Running";
+  const exits = run.containers.map(hasTerminated);
+  if (exits.length === 0 || exits.some((e) => !e)) return "Pending";
   if (policy === "Always") return "Running";
-  if (terminated.exitCode === 0) return "Succeeded";
+  if (exits.every((e) => e!.exitCode === 0)) return "Succeeded";
   if (policy === "Never") return "Failed";
   return "Running";
 }
 
-export function buildPodStatus(pod: Pod, run: RunState, nowIso: string): PodStatus {
-  const container = pod.spec.containers[0];
-  const prev = pod.status;
-  const phase = podPhase(pod, run);
-  const containerStatus: ContainerStatus = {
-    name: container.name,
-    image: container.image,
-    imageID: "",
+function toStatus(run: ContainerRun): ContainerStatus {
+  return {
+    name: run.name,
+    image: run.image,
+    imageID: run.imageID,
     containerID: run.containerID,
     ready: run.ready,
     started: run.started,
@@ -590,13 +583,24 @@ export function buildPodStatus(pod: Pod, run: RunState, nowIso: string): PodStat
     state: run.state,
     lastState: run.lastState ?? {},
   };
+}
+
+export function buildPodStatus(pod: Pod, run: RunState, nowIso: string): PodStatus {
+  const prev = pod.status;
+  const phase = podPhase(pod, run);
   const conditions: PodCondition[] = [];
   conditions.push(condition(prev?.conditions, { type: "PodReadyToStartContainers", status: run.sandboxReady ? "True" : "False" }, nowIso));
-  conditions.push(condition(prev?.conditions, phase === "Succeeded" ? { type: "Initialized", status: "True", reason: "PodCompleted" } : { type: "Initialized", status: "True" }, nowIso));
+  if (run.initialized) {
+    conditions.push(condition(prev?.conditions, phase === "Succeeded" ? { type: "Initialized", status: "True", reason: "PodCompleted" } : { type: "Initialized", status: "True" }, nowIso));
+  } else {
+    const incomplete = (pod.spec.initContainers ?? []).filter((c) => c.restartPolicy !== "Always" && run.initContainers.find((r) => r.name === c.name)?.state.terminated?.exitCode !== 0).map((c) => c.name);
+    conditions.push(condition(prev?.conditions, { type: "Initialized", status: "False", reason: "ContainersNotInitialized", message: `containers with incomplete status: [${incomplete.join(" ")}]` }, nowIso));
+  }
+  const unready = run.containers.filter((c) => !c.ready).map((c) => c.name);
   let containersReady: PodCondition;
   if (phase === "Succeeded") containersReady = { type: "ContainersReady", status: "False", reason: "PodCompleted" };
   else if (phase === "Failed") containersReady = { type: "ContainersReady", status: "False", reason: "PodFailed" };
-  else if (!run.ready) containersReady = { type: "ContainersReady", status: "False", reason: "ContainersNotReady", message: `containers with unready status: [${container.name}]` };
+  else if (unready.length > 0 || run.containers.length === 0) containersReady = { type: "ContainersReady", status: "False", reason: "ContainersNotReady", message: `containers with unready status: [${unready.join(" ")}]` };
   else containersReady = { type: "ContainersReady", status: "True" };
   conditions.push(condition(prev?.conditions, { ...containersReady, type: "Ready" }, nowIso));
   conditions.push(condition(prev?.conditions, containersReady, nowIso));
@@ -608,9 +612,10 @@ export function buildPodStatus(pod: Pod, run: RunState, nowIso: string): PodStat
     ...prev,
     phase,
     conditions,
-    containerStatuses: [containerStatus],
+    containerStatuses: run.containers.map(toStatus),
     startTime: run.startTime ?? prev?.startTime,
   };
+  if (run.initContainers.length > 0) status.initContainerStatuses = run.initContainers.map(toStatus);
   if (run.reason) status.reason = run.reason;
   else delete status.reason;
   if (run.message) status.message = run.message;
@@ -624,6 +629,83 @@ export function buildPodStatus(pod: Pod, run: RunState, nowIso: string): PodStat
     status.podIPs = [{ ip: run.podIP }];
   }
   return status;
+}
+
+export type Wait = "succeeded" | "started" | "none";
+
+export interface StartPhase {
+  containers: string[];
+  wait: Wait;
+}
+
+export interface Plan {
+  start: StartPhase[];
+  stop: string[][];
+}
+
+export function isSidecar(container: PodContainer): boolean {
+  return container.restartPolicy === "Always";
+}
+
+export function planFor(pod: Pod): Plan {
+  const plan: Plan = { start: [], stop: [] };
+  const sidecars: string[] = [];
+  for (const c of pod.spec.initContainers ?? []) {
+    if (isSidecar(c)) {
+      sidecars.push(c.name);
+      plan.start.push({ containers: [c.name], wait: "started" });
+    } else {
+      plan.start.push({ containers: [c.name], wait: "succeeded" });
+    }
+  }
+  const apps = pod.spec.containers.map((c) => c.name);
+  if (apps.length > 0) {
+    plan.start.push({ containers: apps, wait: "none" });
+    plan.stop.push(apps);
+  }
+  for (const name of sidecars.reverse()) plan.stop.push([name]);
+  return plan;
+}
+
+export type PullPolicy = NonNullable<PodContainer["imagePullPolicy"]>;
+
+export function pullPolicy(container: PodContainer): PullPolicy {
+  if (container.imagePullPolicy) return container.imagePullPolicy;
+  const name = container.image.split("@")[0];
+  const tag = name.slice(name.lastIndexOf("/") + 1).split(":")[1];
+  return !container.image.includes("@") && (tag === undefined || tag === "latest") ? "Always" : "IfNotPresent";
+}
+
+const dockerHubHosts = new Set(["docker.io", "index.docker.io", "registry-1.docker.io"]);
+
+export function registryHost(image: string): string {
+  const first = image.split("/")[0];
+  if (image.includes("/") && (first.includes(".") || first.includes(":") || first === "localhost")) return first;
+  return "docker.io";
+}
+
+function authHost(key: string): string {
+  return key.replace(/^[a-z]+:\/\//, "").split("/")[0];
+}
+
+export function pullAuth(image: string, dockerConfigs: string[]): string | undefined {
+  const host = registryHost(image);
+  const hub = dockerHubHosts.has(host);
+  for (const text of dockerConfigs) {
+    let auths: Record<string, { auth?: string; username?: string; password?: string }> = {};
+    try {
+      auths = (JSON.parse(text) as { auths?: typeof auths }).auths ?? {};
+    } catch {
+      continue;
+    }
+    for (const [key, entry] of Object.entries(auths)) {
+      const keyHost = authHost(key);
+      if (keyHost !== host && !(hub && dockerHubHosts.has(keyHost))) continue;
+      if (entry.auth) return entry.auth;
+      if (entry.username !== undefined) return btoa(`${entry.username}:${entry.password ?? ""}`);
+    }
+  }
+  return undefined;
 }
 
 export function terminationGraceMs(pod: Pod): number {

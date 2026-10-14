@@ -6,28 +6,29 @@ import {
   MAX_CRASH_LOOP_BACKOFF_MS,
   buildPodStatus,
   classifyStartFailure,
-  composeEntrypoint,
   expand,
+  expandCommand,
   gatewayIP,
   mappingFor,
   parseExit,
-  parseImageRef,
   parseInstance,
   parseQuantity,
   pickPodIP,
+  planFor,
   planRestart,
   podPhase,
   probeSpec,
+  pullAuth,
+  pullPolicy,
+  registryHost,
   resolveEnv,
   stepProbe,
   terminationGraceMs,
-  type ImageMeta,
   type Pod,
   type ProbeState,
+  type ContainerRun,
   type RunState,
 } from "../src/podkubelet/spec.ts";
-
-const image: ImageMeta = { entrypoint: ["httpd"], cmd: ["-f", "-p", "8080"], workingDir: "", user: "", env: ["PATH=/bin"] };
 
 function pod(overrides: Partial<Pod["spec"]> = {}, metadata: Partial<Pod["metadata"]> = {}): Pod {
   return {
@@ -46,15 +47,11 @@ test("expand follows the kubelet's $(VAR) expansion rules", () => {
   assert.equal(expand("trailing$", mapping), "trailing$");
 });
 
-test("composeEntrypoint applies command/args over the image's ENTRYPOINT/CMD", () => {
+test("expandCommand expands $(VAR) in command and args and leaves them separate for the image's ENTRYPOINT and CMD", () => {
   const env = { PORT: "9090" };
-  assert.deepEqual(composeEntrypoint({ name: "a", image: "i" }, image, env), ["httpd", "-f", "-p", "8080"]);
-  assert.deepEqual(composeEntrypoint({ name: "a", image: "i", args: ["-p", "$(PORT)"] }, image, env), ["httpd", "-p", "9090"]);
-  assert.deepEqual(composeEntrypoint({ name: "a", image: "i", command: ["sh", "-c"], args: ["echo $(PORT)"] }, image, env), ["sh", "-c", "echo 9090"]);
-  assert.deepEqual(composeEntrypoint({ name: "a", image: "i", command: ["sleep", "1"] }, image, env), ["sleep", "1"]);
-  assert.deepEqual(composeEntrypoint({ name: "a", image: "i", command: ["sleep"] }, undefined, env), ["sleep"]);
-  assert.throws(() => composeEntrypoint({ name: "a", image: "i", args: ["x"] }, undefined, env), /set spec.containers\[\].command/);
-  assert.throws(() => composeEntrypoint({ name: "a", image: "i" }, { ...image, entrypoint: [], cmd: [] }, env), /neither ENTRYPOINT nor CMD/);
+  assert.deepEqual(expandCommand({ name: "a", image: "i" }, env), { command: [], args: [] });
+  assert.deepEqual(expandCommand({ name: "a", image: "i", args: ["-p", "$(PORT)"] }, env), { command: [], args: ["-p", "9090"] });
+  assert.deepEqual(expandCommand({ name: "a", image: "i", command: ["sh", "-c"], args: ["echo $(PORT)"] }, env), { command: ["sh", "-c"], args: ["echo 9090"] });
 });
 
 test("resolveEnv layers envFrom, literal, references and downward API values", async () => {
@@ -156,8 +153,17 @@ test("stepProbe settles only after the thresholds and keeps the run count on rep
   assert.equal(probeSpec({}).failureThreshold, 3);
 });
 
-function run(overrides: Partial<RunState>): RunState {
-  return { state: { waiting: { reason: "ContainerCreating" } }, restartCount: 0, ready: false, started: false, sandboxReady: false, ...overrides };
+function containerRun(overrides: Partial<ContainerRun> = {}): ContainerRun {
+  return { name: "app", image: "images/httpd", imageID: "", state: { waiting: { reason: "ContainerCreating" } }, restartCount: 0, ready: false, started: false, ...overrides };
+}
+
+function run(overrides: Partial<ContainerRun> & Partial<RunState> = {}): RunState {
+  const { name, image, imageID, containerID, state, lastState, restartCount, ready, started, ...podLevel } = overrides;
+  const container = containerRun({ name, image, imageID, containerID, state, lastState, restartCount, ready, started });
+  for (const key of Object.keys(container) as Array<keyof ContainerRun>) {
+    if (container[key] === undefined) delete container[key];
+  }
+  return { initContainers: [], containers: [{ ...containerRun(), ...container }], initialized: true, sandboxReady: false, ...podLevel };
 }
 
 test("podPhase mirrors getPhase for a single app container", () => {
@@ -190,7 +196,7 @@ test("buildPodStatus writes conditions, container status and addresses; transiti
   const t2 = "2026-10-01T00:05:00.000Z";
   const second = buildPodStatus({ ...p, status: first }, running, t2);
   assert.equal(second.conditions?.find((c) => c.type === "Ready")?.lastTransitionTime, t1);
-  const unready = buildPodStatus({ ...p, status: second }, { ...running, ready: false }, t2);
+  const unready = buildPodStatus({ ...p, status: second }, run({ state: { running: { startedAt: t1 } }, ready: false, started: true, sandboxReady: true, podIP: "10.42.255.5", hostIP: "10.42.255.1", startTime: t1 }), t2);
   const ready = unready.conditions?.find((c) => c.type === "Ready");
   assert.equal(ready?.status, "False");
   assert.equal(ready?.reason, "ContainersNotReady");
@@ -217,9 +223,57 @@ test("annotations select the instance shape and the image", () => {
   assert.deepEqual(parseInstance('{"vcpu":1.5,"memoryMib":4608,"diskMb":8000}'), { vcpu: 1.5, memoryMib: 4608, diskMb: 8000 });
   assert.equal(parseInstance(undefined), undefined);
   assert.throws(() => parseInstance('{"vcpu":1}'), /invalid containers.k8flare.com\/instance/);
-  assert.deepEqual(parseImageRef("images/httpd", "x"), { declared: "httpd" });
-  assert.deepEqual(parseImageRef(undefined, "cloudflare/debian-trixie"), { literal: "cloudflare/debian-trixie" });
-  assert.deepEqual(parseImageRef("registry.cloudflare.com/acc/web@sha256:abc", "x"), { literal: "registry.cloudflare.com/acc/web@sha256:abc" });
+});
+
+test("planFor starts init containers one by one, sidecars until started, then every app together; it stops apps first and sidecars in reverse", () => {
+  const p = pod({
+    initContainers: [
+      { name: "migrate", image: "i" },
+      { name: "proxy", image: "i", restartPolicy: "Always" },
+      { name: "logs", image: "i", restartPolicy: "Always" },
+    ],
+    containers: [{ name: "web", image: "i" }, { name: "worker", image: "i" }],
+  });
+  assert.deepEqual(planFor(p), {
+    start: [
+      { containers: ["migrate"], wait: "succeeded" },
+      { containers: ["proxy"], wait: "started" },
+      { containers: ["logs"], wait: "started" },
+      { containers: ["web", "worker"], wait: "none" },
+    ],
+    stop: [["web", "worker"], ["logs"], ["proxy"]],
+  });
+});
+
+test("the default pull policy is Always for untagged and :latest images and IfNotPresent otherwise", () => {
+  assert.equal(pullPolicy({ name: "a", image: "nginx" }), "Always");
+  assert.equal(pullPolicy({ name: "a", image: "nginx:latest" }), "Always");
+  assert.equal(pullPolicy({ name: "a", image: "nginx:1.27" }), "IfNotPresent");
+  assert.equal(pullPolicy({ name: "a", image: "localhost:5000/app" }), "Always");
+  assert.equal(pullPolicy({ name: "a", image: "ghcr.io/o/app@sha256:abc" }), "IfNotPresent");
+  assert.equal(pullPolicy({ name: "a", image: "nginx:1.27", imagePullPolicy: "Always" }), "Always");
+});
+
+test("pull credentials come from the dockerconfigjson entry for the image's registry", () => {
+  const config = JSON.stringify({ auths: { "https://index.docker.io/v1/": { auth: "aHViOnB3" }, "ghcr.io": { username: "me", password: "tok" } } });
+  assert.equal(registryHost("nginx:1.27"), "docker.io");
+  assert.equal(registryHost("ghcr.io/o/app:1"), "ghcr.io");
+  assert.equal(registryHost("localhost:5000/app"), "localhost:5000");
+  assert.equal(pullAuth("nginx:1.27", [config]), "aHViOnB3");
+  assert.equal(pullAuth("ghcr.io/o/app:1", [config]), btoa("me:tok"));
+  assert.equal(pullAuth("quay.io/o/app:1", [config]), undefined);
+  assert.equal(pullAuth("nginx", ["not json"]), undefined);
+});
+
+test("buildPodStatus holds the Pod Pending with Initialized false until the init containers are done", () => {
+  const p = pod({ initContainers: [{ name: "migrate", image: "i" }] });
+  const status = buildPodStatus(p, run({ initialized: false, sandboxReady: true, initContainers: [containerRun({ name: "migrate", state: { running: {} } })] }), "2026-10-01T00:00:00.000Z");
+  assert.equal(status.phase, "Pending");
+  const initialized = status.conditions?.find((c) => c.type === "Initialized");
+  assert.equal(initialized?.status, "False");
+  assert.equal(initialized?.reason, "ContainersNotInitialized");
+  assert.equal(initialized?.message, "containers with incomplete status: [migrate]");
+  assert.equal(status.initContainerStatuses?.[0].name, "migrate");
 });
 
 test("start failures are transient only for capacity messages; exits carry their code", () => {
