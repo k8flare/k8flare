@@ -3,7 +3,7 @@ import { clusterName } from "../clusterid.ts";
 import { apiserverFetch } from "../loader.ts";
 import { PodAPI } from "./api.ts";
 import { resolveClusterTarget } from "./cluster.ts";
-import { Crictl, CONFIG_ROOT, containerConfig, podLogDirectory, sandboxConfig, volumeDirectory, type ExecResult } from "./cri.ts";
+import { Crictl, CONFIG_ROOT, containerConfig, podLogDirectory, sandboxConfig, volumeDirectory, type ContainerConfig, type ExecResult } from "./cri.ts";
 import { routeEgress, unreachable, type ClusterFetcher } from "./egress.ts";
 import type { PodLedger } from "./ledger.ts";
 import { encodeStatus, exitStatus, internalErrorStatus, parseTerminalSize } from "./protocol.ts";
@@ -731,16 +731,16 @@ export class PodKubelet extends DurableObject<Env> {
     if (!sandboxId) return;
     c.nextStartAt = undefined;
     c.state = { waiting: { reason: "ContainerCreating" } };
-    let env: Record<string, string>;
-    let command: string[];
-    let args: string[];
+    let config: ContainerConfig;
+    const attempt = c.restartCount;
     try {
       const podEnv = await resolveEnv({ pod, container: spec, podIP: this.state.podIP!, hostIP: this.state.hostIP! }, {
         configMap: (n) => this.api.configMapData(pod.metadata.namespace, n),
         secret: (n) => this.api.secretData(pod.metadata.namespace, n),
       });
-      env = { ...platformEnv(), ...podEnv };
-      ({ command, args } = expandCommand(spec, env));
+      const env = { ...platformEnv(), ...podEnv };
+      const { command, args } = expandCommand(spec, env);
+      config = containerConfig(pod, spec, attempt, command, args, env);
     } catch (err) {
       await this.api.event(pod, "Warning", "Failed", `Error: ${errorText(err)}`, this.fieldPath(pod, name)).catch(() => {});
       await this.retryLater(pod, name, "CreateContainerConfigError", errorText(err));
@@ -754,15 +754,16 @@ export class PodKubelet extends DurableObject<Env> {
       return;
     }
     if (!imageID || this.state.phase !== "running") return;
-    const attempt = c.restartCount;
+    let created: string | undefined;
     try {
       const cri = this.cri;
       const path = `${CONFIG_ROOT}/${name}-${attempt}.json`;
-      await cri.writeFile(path, JSON.stringify(containerConfig(pod, spec, attempt, command, args, env)));
-      const id = await cri.createContainer(sandboxId, path, SANDBOX_CONFIG_PATH);
-      await cri.startContainer(id);
-      c.id = id;
+      await cri.writeFile(path, JSON.stringify(config));
+      created = await cri.createContainer(sandboxId, path, SANDBOX_CONFIG_PATH);
+      await cri.startContainer(created);
+      c.id = created;
     } catch (err) {
+      if (created) await this.cri.removeContainer(created).catch(() => {});
       await this.api.event(pod, "Warning", "Failed", `Error: ${errorText(err)}`, this.fieldPath(pod, name)).catch(() => {});
       await this.retryLater(pod, name, "CreateContainerError", errorText(err));
       return;

@@ -33,6 +33,7 @@ class FakeCRI {
   images = new Map<string, { id: string; repoDigests: string[] }>();
   pullAuths: Array<string | undefined> = [];
   failPulls = new Set<string>();
+  failStarts = 0;
   containers: FakeCRIContainer[] = [];
   stopTimeouts: Record<string, number> = {};
   notReady = 0;
@@ -105,6 +106,10 @@ class FakeCRI {
       }
       case "start": {
         const c = this.containers.find((x) => x.id === rest[0])!;
+        if (this.failStarts > 0) {
+          this.failStarts--;
+          return fail("failed to start container: exec format error");
+        }
         c.state = "CONTAINER_RUNNING";
         this.calls.push(`start ${c.name}`);
         return ok(c.id);
@@ -745,6 +750,29 @@ test("when the runtime container exits unexpectedly the sandbox is rebuilt and t
   assert.equal(appStatus(h).restartCount, 1);
   assert.equal(appStatus(h).lastState.terminated?.reason, "ContainerStatusUnknown");
   assert.equal(latest(h.api.statuses)!.phase, "Running");
+});
+
+test("a container whose start fails is removed and created again on the next try", async () => {
+  const h = await harness(makePod());
+  h.cri.failStarts = 1;
+  await h.reconcile();
+  assert.equal(appStatus(h).state.waiting?.reason, "CreateContainerError");
+  assert.equal(h.cri.containers.length, 0);
+  await h.tick(11_000);
+  assert.equal(appStatus(h).state.running !== undefined, true);
+  assert.equal(h.cri.byName("app").attempt, 0);
+});
+
+test("a volumeMount of a kind the runtime does not support yet is a CreateContainerConfigError", async () => {
+  const pod = makePod({
+    volumes: [{ name: "conf", configMap: { name: "cm" } }],
+    containers: [{ name: "app", image: "nginx:1.27", volumeMounts: [{ name: "conf", mountPath: "/etc/conf" }] }],
+  });
+  const h = await harness(pod);
+  await h.reconcile();
+  assert.equal(appStatus(h).state.waiting?.reason, "CreateContainerConfigError");
+  assert.match(appStatus(h).state.waiting?.message ?? "", /volume conf is not supported by the containerd runtime yet/);
+  assert.equal(h.cri.containers.length, 0);
 });
 
 test("missing env sources keep the container in CreateContainerConfigError and nothing is created", async () => {

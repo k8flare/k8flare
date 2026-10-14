@@ -195,8 +195,8 @@ declared in `cloudflare.config.ts` under the `PodKubelet` container as
 - **Pulls** happen when a container is first created, per container, with
   the kubelet's default policy (`Always` for no tag or `:latest`,
   otherwise `IfNotPresent`); `ErrImagePull` then `ImagePullBackOff`
-  (10 s doubling) and `ErrImageNeverPull` are reported. Restarts do not
-  pull again, even for `Always`. `imagePullSecrets` are read from
+  (10 s doubling) and `ErrImageNeverPull` are reported. A restart
+  goes through the same policy, so `Always` pulls again. `imagePullSecrets` are read from
   `.dockerconfigjson`; the entry matching the image's registry host
   (Docker Hub aliases included) is passed as `crictl pull --auth <base64>`
   (not `--creds`, which would show in `ps` inside the container).
@@ -269,12 +269,18 @@ but **never reached Running**: `crictl runp` fails in runc with
 `unable to start container process: can't get final child's PID from pipe:
 EOF`; run by hand, runc dies in container init with `operation not
 permitted` after the keyring and cgroup problems above were worked
-around. The runtime container is linux/amd64 on an arm64 host (Rosetta),
-under Docker's default seccomp profile (strace output is undecodable);
-that is the only difference found from the platform, where the spike
-ran inner containers. So the sandbox, pull and start paths above `runp`
-are exercised locally, everything from `runp` on is checked only by the
-unit tests until a deployment.
+around. Measured discriminator, running the same built image directly
+with Docker (linux/amd64 on this arm64 host, so under Rosetta): with
+`--privileged` or `--cap-add ALL` runc, `crictl runp` (NODE network),
+`crictl pull nginx:1.27` and two containers in the sandbox all work;
+with only `--cap-add SYS_ADMIN --security-opt apparmor=unconfined` (what
+`cf dev` gives the container) they fail as above, with or without
+`seccomp=unconfined` or `systempaths=unconfined`; adding `NET_ADMIN` makes a
+manual `runc run` succeed but not `crictl runp`. So Rosetta is ruled out and
+the cause is a capability that `cf dev`'s container lacks and the
+platform's has; which one is not isolated. Everything above `runp` is
+exercised locally; everything from `runp` on is checked by the unit tests
+here and, outside `cf dev`, by hand with `docker run --cap-add ALL`.
 
 Found while driving it (not changed here):
 
