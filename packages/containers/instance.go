@@ -23,6 +23,9 @@ const (
 	customMaxDiskMb    = 20000
 	mib                = 1024 * 1024
 	mb                 = 1000 * 1000
+
+	containerdRuntimeMemoryMib = 128
+	containerdRuntimeMilliCPU  = 0
 )
 
 type namedInstance struct {
@@ -56,12 +59,51 @@ func InstanceFor(pod *corev1.Pod) (string, error) {
 }
 
 func podFootprint(pod *corev1.Pod) (cpu, memory, disk resource.Quantity) {
-	for _, c := range pod.Spec.Containers {
-		cpu = maxQuantity(cpu, *c.Resources.Requests.Cpu(), *c.Resources.Limits.Cpu())
-		memory = maxQuantity(memory, *c.Resources.Requests.Memory(), *c.Resources.Limits.Memory())
+	cpu, memory = effectiveRequests(pod)
+	for _, c := range allContainers(pod) {
 		disk = maxQuantity(disk, *c.Resources.Requests.StorageEphemeral(), *c.Resources.Limits.StorageEphemeral())
 	}
+	if cpu.IsZero() && memory.IsZero() && disk.IsZero() {
+		return cpu, memory, disk
+	}
+	cpu.Add(*resource.NewMilliQuantity(containerdRuntimeMilliCPU, resource.DecimalSI))
+	memory.Add(*resource.NewQuantity(containerdRuntimeMemoryMib*mib, resource.BinarySI))
 	return cpu, memory, disk
+}
+
+func effectiveRequests(pod *corev1.Pod) (cpu, memory resource.Quantity) {
+	var sidecarCPU, sidecarMemory, initCPU, initMemory resource.Quantity
+	for _, c := range pod.Spec.InitContainers {
+		containerCPU, containerMemory := containerRequests(c)
+		if isSidecar(c) {
+			sidecarCPU.Add(containerCPU)
+			sidecarMemory.Add(containerMemory)
+			initCPU = maxQuantity(initCPU, sidecarCPU)
+			initMemory = maxQuantity(initMemory, sidecarMemory)
+			continue
+		}
+		containerCPU.Add(sidecarCPU)
+		containerMemory.Add(sidecarMemory)
+		initCPU = maxQuantity(initCPU, containerCPU)
+		initMemory = maxQuantity(initMemory, containerMemory)
+	}
+	cpu, memory = sidecarCPU, sidecarMemory
+	for _, c := range pod.Spec.Containers {
+		containerCPU, containerMemory := containerRequests(c)
+		cpu.Add(containerCPU)
+		memory.Add(containerMemory)
+	}
+	return maxQuantity(cpu, initCPU), maxQuantity(memory, initMemory)
+}
+
+func containerRequests(c corev1.Container) (cpu, memory resource.Quantity) {
+	cpu = maxQuantity(cpu, *c.Resources.Requests.Cpu(), *c.Resources.Limits.Cpu())
+	memory = maxQuantity(memory, *c.Resources.Requests.Memory(), *c.Resources.Limits.Memory())
+	return cpu, memory
+}
+
+func allContainers(pod *corev1.Pod) []corev1.Container {
+	return append(append([]corev1.Container{}, pod.Spec.InitContainers...), pod.Spec.Containers...)
 }
 
 func maxQuantity(current resource.Quantity, candidates ...resource.Quantity) resource.Quantity {
