@@ -282,24 +282,32 @@ platform's has; which one is not isolated. Everything above `runp` is
 exercised locally; everything from `runp` on is checked by the unit tests
 here and, outside `cf dev`, by hand with `docker run --cap-add ALL`.
 
-Found while driving it (not changed here):
+Found while driving it (all fixed in the follow-up commits):
 
-- The placement pass cannot create the virtual Node: `scheduler:
-  containers placement failed: nodes is forbidden: User
-  "system:kube-scheduler" cannot create resource "nodes"`. The scheduler
-  component identity is the stock kube-scheduler role. Locally the Node
-  was created by hand with the admin token.
-- `containers.k8flare.com/instance: basic` (what a 250m/1Gi Pod gets) is
-  rejected by the local runtime with `Invalid container instance type.`;
-  the Workers types list only `lite | standard-1..4` or a custom shape.
-  Needs a check on the platform; Pods asking cpu 1 / memory 4Gi get a
-  custom shape and are accepted.
-- DaemonSet Pods (`k8flare-node-proxy`) are bound to the virtual Node by
-  the DaemonSet controller and picked up by the PodKubelet, which tries to
-  run them (hostNetwork/hostPath) in containerd.
+- The placement pass could not create the virtual Node (`nodes is
+  forbidden: User "system:kube-scheduler"`): the scheduler component
+  identity only has the stock kube-scheduler role and v1 never granted
+  node creation. Fixed in `packages/apiserver-authz/components.go`: a
+  ClusterRole `system:k8flare:scheduler-virtual-node` (create `nodes`,
+  update `nodes/status`) bound to `system:kube-scheduler`, covered by
+  `TestComponentIdentitiesGetOnlyTheirUpstreamRoles`.
+- `basic` is not accepted by `ctx.container.start({instance})` (the
+  Workers types list `lite | standard-1..4` or a custom shape; the local
+  runtime answers `Invalid container instance type.`). `packages/containers`
+  now offers only `standard-1` below 1 vCPU (500m, 4 GiB, 8000M); with
+  the 384 MiB allowance a Pod fits it up to 3712 MiB of requests.
+- DaemonSet Pods landed on the virtual Node because node-proxy tolerates
+  everything. Its node affinity now excludes `type=virtual-kubelet`;
+  `TestPackagedDaemonSetsStayOffVirtualNodes` requires that of every
+  packaged DaemonSet. User DaemonSets that tolerate everything are not
+  covered.
+- A runtime container that exits is now handled like other start
+  failures: the sandbox state is reset and the restart waits 5 s doubling
+  to 5 min (the backoff resets only when a start succeeds, so a runtime
+  that comes up and dies at once is retried at the 5 s minimum).
+- `writeFile` sends content as base64 in 64 KiB chunks (`printf | base64
+  -d`, appending after the first), so no `exec` argument approaches the
+  128 KiB limit (`test/cri.test.ts`).
 
-Known limits left in step 3: `writeFile` passes a config as one `exec`
-argument (128 KiB cap, so a very large `envFrom` Secret fails the
-container); a runtime container that exits with a non-platform message is
-restarted at once without backoff; `reconcile()` now returns `phase`
-before the alarm has run, and nothing in the wake path reads it.
+Known limits left in step 3: `reconcile()` now returns `phase` before the
+alarm has run, and nothing in the wake path reads it.
