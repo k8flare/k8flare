@@ -14,7 +14,6 @@ export interface CRIMount {
 
 export interface SandboxConfig {
   metadata: { name: string; namespace: string; uid: string; attempt: number };
-  hostname: string;
   log_directory: string;
   labels: Record<string, string>;
   linux: { security_context: { namespace_options: { network: number } } };
@@ -44,7 +43,6 @@ export function volumeDirectory(pod: Pod, volume: string): string {
 export function sandboxConfig(pod: Pod): SandboxConfig {
   return {
     metadata: { name: pod.metadata.name, namespace: pod.metadata.namespace, uid: pod.metadata.uid, attempt: 0 },
-    hostname: pod.metadata.name,
     log_directory: podLogDirectory(pod),
     labels: { "io.kubernetes.pod.name": pod.metadata.name, "io.kubernetes.pod.namespace": pod.metadata.namespace, "io.kubernetes.pod.uid": pod.metadata.uid },
     linux: { security_context: { namespace_options: { network: NAMESPACE_MODE_NODE } } },

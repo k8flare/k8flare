@@ -459,6 +459,7 @@ async function harness(pod: Pod) {
   };
   const reconcile = async () => {
     await kubelet.reconcile({ namespace: "default", name: pod.metadata.name });
+    await kubelet.alarm();
     await settle();
   };
   return { container, cri, storage, ledger, api, kubelet, settle, exit, tick, reconcile, peers };
@@ -730,6 +731,7 @@ test("a capacity failure retries on an alarm with backoff after a Warning Event"
   assert.equal(appStatus(h).state.waiting?.reason, "CreateContainerError");
   assert.ok(h.storage.alarm !== null && h.storage.alarm > Date.now() + 4_000);
   await h.tick(6_000);
+  await h.tick(0);
   assert.equal(h.container.starts.length, 2);
   assert.equal(h.cri.sandboxes, 2);
 });

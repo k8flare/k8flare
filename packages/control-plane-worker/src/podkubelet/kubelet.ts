@@ -339,7 +339,13 @@ export class PodKubelet extends DurableObject<Env> {
       await this.writeStatus(pod);
       return;
     }
-    await this.advance();
+    await this.kick();
+  }
+
+  private async kick(): Promise<void> {
+    this.state.alarms.keepalive = Math.min(this.state.alarms.keepalive ?? Infinity, Date.now());
+    await this.save();
+    await this.scheduleAlarm();
   }
 
   private async podGone(): Promise<void> {
@@ -424,7 +430,7 @@ export class PodKubelet extends DurableObject<Env> {
       await this.createSandbox(pod);
     } catch (err) {
       const message = errorText(err);
-      await this.failStart(pod, "CreateContainerError", message, classifyStartFailure(message) === "transient" || /containerd did not become ready/.test(message));
+      await this.failStart(pod, "CreateContainerError", message, true);
       return false;
     }
     this.state.phase = "running";
@@ -1026,19 +1032,22 @@ export class PodKubelet extends DurableObject<Env> {
 
   private async keepalive(): Promise<void> {
     const container = this.container;
-    if (!container || this.state.phase !== "running") return;
-    if (Date.now() - this.state.lastKeepaliveAt >= KEEPALIVE_INTERVAL_MS) {
-      try {
-        await container.setInactivityTimeout(INACTIVITY_TIMEOUT_MS);
-        this.state.lastKeepaliveAt = Date.now();
-      } catch (err) {
-        this.log(`keepalive: ${errorText(err)}`);
+    if (!container) return;
+    if (this.state.phase === "running") {
+      if (Date.now() - this.state.lastKeepaliveAt >= KEEPALIVE_INTERVAL_MS) {
+        try {
+          await container.setInactivityTimeout(INACTIVITY_TIMEOUT_MS);
+          this.state.lastKeepaliveAt = Date.now();
+        } catch (err) {
+          this.log(`keepalive: ${errorText(err)}`);
+        }
+      }
+      if (!container.running) {
+        if (!this.monitoring) await this.onRuntimeExit(new Error("container is not running: ContainerStatusUnknown"));
+        return;
       }
     }
-    if (!container.running) {
-      if (!this.monitoring) await this.onRuntimeExit(new Error("container is not running: ContainerStatusUnknown"));
-      return;
-    }
+    if (this.state.phase === "startfailed" && this.state.alarms.startRetry !== undefined) return;
     await this.advance();
   }
 

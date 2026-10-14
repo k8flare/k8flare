@@ -5,12 +5,18 @@ state = "/run/containerd"
 [grpc]
   address = "/run/containerd/containerd.sock"
 
+[plugins.'io.containerd.cri.v1.images']
+  snapshotter = "@SNAPSHOTTER@"
+
+[[plugins.'io.containerd.transfer.v1.local'.unpack_config]]
+  platform = "linux/amd64"
+  snapshotter = "@SNAPSHOTTER@"
+
 [plugins.'io.containerd.cri.v1.runtime']
   enable_selinux = false
   disable_apparmor = true
 
 [plugins.'io.containerd.cri.v1.runtime'.containerd]
-  snapshotter = "native"
   default_runtime_name = "runc"
 
 [plugins.'io.containerd.cri.v1.runtime'.containerd.runtimes.runc]
@@ -19,3 +25,4 @@ state = "/run/containerd"
 [plugins.'io.containerd.cri.v1.runtime'.containerd.runtimes.runc.options]
   SystemdCgroup = false
   NoPivotRoot = true
+  NoNewKeyring = true

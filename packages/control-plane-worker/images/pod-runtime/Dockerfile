@@ -9,7 +9,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates
     chmod 0755 /usr/local/sbin/runc && \
     curl -fsSL "https://github.com/kubernetes-sigs/cri-tools/releases/download/v${CRICTL_VERSION}/crictl-v${CRICTL_VERSION}-linux-amd64.tar.gz" | tar -C /usr/local/bin -xz && \
     apt-get purge -y curl && apt-get autoremove -y && rm -rf /var/lib/apt/lists/*
-COPY config.toml /etc/containerd/config.toml
+COPY config.toml.in /etc/containerd/config.toml.in
 COPY crictl.yaml /etc/crictl.yaml
 COPY entrypoint.sh /usr/local/bin/entrypoint
 RUN chmod 0755 /usr/local/bin/entrypoint
