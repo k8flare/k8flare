@@ -41,6 +41,9 @@ spec:
                     values: ["linux"]
                   - key: k8flare.com/agent
                     operator: DoesNotExist
+                  - key: type
+                    operator: NotIn
+                    values: ["virtual-kubelet"]
       containers:
       - name: node-proxy
         image: "ghcr.io/k8flare/node-proxy:latest"

@@ -461,6 +461,40 @@ func TestPackagedManifestsDecode(t *testing.T) {
 	}
 }
 
+func TestPackagedDaemonSetsStayOffVirtualNodes(t *testing.T) {
+	seen := 0
+	for _, f := range Render(Packaged(), Vars()) {
+		objs, err := Decode(f.Content)
+		if err != nil {
+			t.Fatalf("%s: %v", f.Name, err)
+		}
+		for _, o := range objs {
+			if o.GetKind() != "DaemonSet" {
+				continue
+			}
+			seen++
+			terms, _, _ := unstructured.NestedSlice(o.Object, "spec", "template", "spec", "affinity", "nodeAffinity", "requiredDuringSchedulingIgnoredDuringExecution", "nodeSelectorTerms")
+			excluded := false
+			for _, term := range terms {
+				exprs, _, _ := unstructured.NestedSlice(term.(map[string]any), "matchExpressions")
+				for _, e := range exprs {
+					m := e.(map[string]any)
+					values, _ := m["values"].([]any)
+					if m["key"] == "type" && m["operator"] == "NotIn" && len(values) == 1 && values[0] == "virtual-kubelet" {
+						excluded = true
+					}
+				}
+			}
+			if !excluded {
+				t.Errorf("%s/%s does not exclude type=virtual-kubelet nodes", f.Name, o.GetName())
+			}
+		}
+	}
+	if seen == 0 {
+		t.Fatal("no packaged DaemonSet")
+	}
+}
+
 func TestLocalStorageIsTheDefaultWaitForFirstConsumerClass(t *testing.T) {
 	var file File
 	for _, f := range Packaged() {
