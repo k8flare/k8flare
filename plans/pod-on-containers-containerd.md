@@ -297,3 +297,9 @@ Found while driving it (not changed here):
 - DaemonSet Pods (`k8flare-node-proxy`) are bound to the virtual Node by
   the DaemonSet controller and picked up by the PodKubelet, which tries to
   run them (hostNetwork/hostPath) in containerd.
+
+Known limits left in step 3: `writeFile` passes a config as one `exec`
+argument (128 KiB cap, so a very large `envFrom` Secret fails the
+container); a runtime container that exits with a non-platform message is
+restarted at once without backoff; `reconcile()` now returns `phase`
+before the alarm has run, and nothing in the wake path reads it.
