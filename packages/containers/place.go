@@ -25,7 +25,7 @@ type Result struct {
 	Rejected int `json:"rejected"`
 }
 
-func Place(ctx context.Context, client kubernetes.Interface, declared []string) (*Result, error) {
+func Place(ctx context.Context, client kubernetes.Interface) (*Result, error) {
 	if err := EnsureNode(ctx, client); err != nil {
 		return nil, err
 	}
@@ -41,7 +41,7 @@ func Place(ctx context.Context, client kubernetes.Interface, declared []string) 
 			if pod.Spec.SchedulerName != SchedulerName || pod.Spec.NodeName != "" || pod.DeletionTimestamp != nil || pod.Status.Phase == corev1.PodSucceeded || pod.Status.Phase == corev1.PodFailed {
 				continue
 			}
-			annotations, err := Validate(pod, declared)
+			annotations, err := Validate(pod)
 			if err != nil {
 				if err := reject(ctx, client, pod, err.Error()); err != nil {
 					return nil, err

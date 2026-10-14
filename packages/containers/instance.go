@@ -11,7 +11,6 @@ import (
 
 const (
 	InstanceAnnotation = "containers.k8flare.com/instance"
-	ImageAnnotation    = "containers.k8flare.com/image"
 
 	customMinVCPU      = 1.0
 	customMaxVCPU      = 4.0

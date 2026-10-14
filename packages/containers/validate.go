@@ -6,7 +6,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 )
 
-func Validate(pod *corev1.Pod, declared []string) (map[string]string, error) {
+func Validate(pod *corev1.Pod) (map[string]string, error) {
 	if len(pod.Spec.Containers) == 0 {
 		return nil, fmt.Errorf("at least one container is required")
 	}
@@ -35,21 +35,11 @@ func Validate(pod *corev1.Pod, declared []string) (map[string]string, error) {
 	if err := checkPortCollisions(pod); err != nil {
 		return nil, err
 	}
-	var image string
-	for i, c := range allContainers(pod) {
-		resolved, err := ResolveImage(c.Image, declared)
-		if err != nil {
-			return nil, err
-		}
-		if i == len(pod.Spec.InitContainers) {
-			image = resolved
-		}
-	}
 	instance, err := InstanceFor(pod)
 	if err != nil {
 		return nil, err
 	}
-	return map[string]string{ImageAnnotation: image, InstanceAnnotation: instance}, nil
+	return map[string]string{InstanceAnnotation: instance}, nil
 }
 
 func volumeKind(v corev1.Volume) string {

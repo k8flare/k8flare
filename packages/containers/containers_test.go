@@ -126,12 +126,7 @@ func TestValidateRejectsUnsupportedFields(t *testing.T) {
 		{"privileged init", func(p *corev1.Pod) {
 			p.Spec.InitContainers = []corev1.Container{{Name: "i", Image: "cloudflare/debian-trixie", SecurityContext: &corev1.SecurityContext{Privileged: &yes}}}
 		}, `privileged containers are not supported (container "i")`},
-		{"image of sidecar", func(p *corev1.Pod) {
-			always := corev1.ContainerRestartPolicyAlways
-			p.Spec.InitContainers = []corev1.Container{{Name: "s", Image: "nginx:1.27", RestartPolicy: &always}}
-		}, "digest-pinned"},
 		{"no containers", func(p *corev1.Pod) { p.Spec.Containers = nil }, "at least one container"},
-		{"image", func(p *corev1.Pod) { p.Spec.Containers[0].Image = "nginx:1.27" }, "digest-pinned"},
 		{"shape", func(p *corev1.Pod) {
 			p.Spec.Containers[0].Resources.Requests = corev1.ResourceList{"cpu": resource.MustParse("2"), "memory": resource.MustParse("1Gi")}
 		}, "3072 MiB per vCPU"},
@@ -140,17 +135,17 @@ func TestValidateRejectsUnsupportedFields(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			pod := podWith(nil, nil)
 			tc.edit(pod)
-			_, err := Validate(pod, nil)
+			_, err := Validate(pod)
 			if err == nil || !strings.Contains(err.Error(), tc.want) {
 				t.Fatalf("err = %v, want %q", err, tc.want)
 			}
 		})
 	}
-	got, err := Validate(podWith(map[corev1.ResourceName]string{"cpu": "1", "memory": "3Gi"}, nil), nil)
+	got, err := Validate(podWith(map[corev1.ResourceName]string{"cpu": "1", "memory": "3Gi"}, nil))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got[ImageAnnotation] != "cloudflare/debian-trixie" || got[InstanceAnnotation] != `{"vcpu":1,"memoryMib":3456,"diskMb":2000}` {
+	if got[InstanceAnnotation] != `{"vcpu":1,"memoryMib":3456,"diskMb":2000}` {
 		t.Fatalf("annotations = %v", got)
 	}
 }
@@ -171,7 +166,7 @@ func TestPlaceBindsFitAndRejectsUnfit(t *testing.T) {
 	client := fake.NewSimpleClientset(fit, unfit, other)
 	ctx := context.Background()
 
-	result, err := Place(ctx, client, nil)
+	result, err := Place(ctx, client)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -199,7 +194,7 @@ func TestPlaceBindsFitAndRejectsUnfit(t *testing.T) {
 	if bound == nil || bound.Name != "fit" || bound.Target.Name != NodeName {
 		t.Fatalf("binding = %+v", bound)
 	}
-	if bound.Annotations[InstanceAnnotation] != `{"vcpu":1.5,"memoryMib":4992,"diskMb":2000}` || bound.Annotations[ImageAnnotation] != "cloudflare/debian-trixie" {
+	if bound.Annotations[InstanceAnnotation] != `{"vcpu":1.5,"memoryMib":4992,"diskMb":2000}` {
 		t.Fatalf("binding annotations = %v", bound.Annotations)
 	}
 
@@ -220,7 +215,7 @@ func TestPlaceBindsFitAndRejectsUnfit(t *testing.T) {
 		t.Fatalf("condition = %+v", scheduled)
 	}
 
-	if _, err := Place(ctx, client, nil); err != nil {
+	if _, err := Place(ctx, client); err != nil {
 		t.Fatal(err)
 	}
 	events, err := client.CoreV1().Events("default").List(ctx, metav1.ListOptions{})
@@ -264,11 +259,11 @@ func TestValidateAcceptsComputeClass(t *testing.T) {
 		{Name: "d", VolumeSource: corev1.VolumeSource{DownwardAPI: &corev1.DownwardAPIVolumeSource{}}},
 		{Name: "e", VolumeSource: corev1.VolumeSource{Projected: &corev1.ProjectedVolumeSource{}}},
 	}
-	got, err := Validate(pod, nil)
+	got, err := Validate(pod)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got[ImageAnnotation] != "cloudflare/debian-trixie" || got[InstanceAnnotation] != "basic" {
+	if got[InstanceAnnotation] != "basic" {
 		t.Fatalf("annotations = %v", got)
 	}
 }
@@ -294,7 +289,7 @@ func TestValidatePortCollisions(t *testing.T) {
 			pod := podWith(nil, nil)
 			pod.Spec.InitContainers = tc.init
 			pod.Spec.Containers = tc.containers
-			_, err := Validate(pod, nil)
+			_, err := Validate(pod)
 			if tc.want == "" {
 				if err != nil {
 					t.Fatal(err)

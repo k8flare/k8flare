@@ -44,7 +44,7 @@ func main() {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return
 		}
-		placed, err := containers.Place(r.Context(), client, containers.ParseDeclaredImages(bridge.Getenv(containers.DeclaredImagesEnv)))
+		placed, err := containers.Place(r.Context(), client)
 		if err != nil {
 			println("scheduler: containers placement failed:", err.Error())
 		} else if placed.Bound+placed.Rejected > 0 {
