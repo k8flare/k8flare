@@ -13,8 +13,6 @@ const (
 	InstanceAnnotation = "containers.k8flare.com/instance"
 	ImageAnnotation    = "containers.k8flare.com/image"
 
-	DefaultInstance = "lite"
-
 	customMinVCPU      = 1.0
 	customMaxVCPU      = 4.0
 	customMibPerVCPU   = 3072
@@ -24,7 +22,7 @@ const (
 	mib                = 1024 * 1024
 	mb                 = 1000 * 1000
 
-	containerdRuntimeMemoryMib = 128
+	containerdRuntimeMemoryMib = 384
 	containerdRuntimeMilliCPU  = 0
 )
 
@@ -36,7 +34,6 @@ type namedInstance struct {
 }
 
 var namedInstances = []namedInstance{
-	{name: "lite", cpu: resource.MustParse("62.5m"), memory: resource.MustParse("256Mi"), disk: resource.MustParse("2000M")},
 	{name: "basic", cpu: resource.MustParse("250m"), memory: resource.MustParse("1Gi"), disk: resource.MustParse("4000M")},
 	{name: "standard-1", cpu: resource.MustParse("500m"), memory: resource.MustParse("4Gi"), disk: resource.MustParse("8000M")},
 }
@@ -49,9 +46,6 @@ type customInstance struct {
 
 func InstanceFor(pod *corev1.Pod) (string, error) {
 	cpu, memory, disk := podFootprint(pod)
-	if cpu.IsZero() && memory.IsZero() && disk.IsZero() {
-		return DefaultInstance, nil
-	}
 	if cpu.MilliValue() < 1000 {
 		return namedInstanceFor(cpu, memory, disk)
 	}
@@ -62,9 +56,6 @@ func podFootprint(pod *corev1.Pod) (cpu, memory, disk resource.Quantity) {
 	cpu, memory = effectiveRequests(pod)
 	for _, c := range allContainers(pod) {
 		disk = maxQuantity(disk, *c.Resources.Requests.StorageEphemeral(), *c.Resources.Limits.StorageEphemeral())
-	}
-	if cpu.IsZero() && memory.IsZero() && disk.IsZero() {
-		return cpu, memory, disk
 	}
 	cpu.Add(*resource.NewMilliQuantity(containerdRuntimeMilliCPU, resource.DecimalSI))
 	memory.Add(*resource.NewQuantity(containerdRuntimeMemoryMib*mib, resource.BinarySI))

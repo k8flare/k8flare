@@ -36,19 +36,20 @@ func TestInstanceFor(t *testing.T) {
 		want     string
 		wantErr  string
 	}{
-		{name: "nothing requested", want: "lite"},
-		{name: "tiny", requests: map[corev1.ResourceName]string{"cpu": "50m", "memory": "128Mi"}, want: "lite"},
-		{name: "quarter cpu", requests: map[corev1.ResourceName]string{"cpu": "250m", "memory": "896Mi"}, want: "basic"},
+		{name: "nothing requested", want: "basic"},
+		{name: "tiny", requests: map[corev1.ResourceName]string{"cpu": "50m", "memory": "128Mi"}, want: "basic"},
+		{name: "quarter cpu", requests: map[corev1.ResourceName]string{"cpu": "250m", "memory": "512Mi"}, want: "basic"},
 		{name: "allowance pushes past basic", requests: map[corev1.ResourceName]string{"cpu": "250m", "memory": "1Gi"}, want: "standard-1"},
-		{name: "allowance pushes past lite", requests: map[corev1.ResourceName]string{"memory": "129Mi"}, want: "basic"},
+		{name: "allowance fills basic exactly", requests: map[corev1.ResourceName]string{"memory": "640Mi"}, want: "basic"},
+		{name: "allowance pushes past basic by one", requests: map[corev1.ResourceName]string{"memory": "641Mi"}, want: "standard-1"},
 		{name: "limit wins", requests: map[corev1.ResourceName]string{"cpu": "50m"}, limits: map[corev1.ResourceName]string{"memory": "3Gi"}, want: "standard-1"},
 		{name: "half cpu with big disk", requests: map[corev1.ResourceName]string{"cpu": "500m", "memory": "1Gi", "ephemeral-storage": "5G"}, want: "standard-1"},
 		{name: "below 1 vcpu but too much memory", requests: map[corev1.ResourceName]string{"cpu": "500m", "memory": "6Gi"}, wantErr: "largest named instance standard-1"},
-		{name: "custom one vcpu", requests: map[corev1.ResourceName]string{"cpu": "1", "memory": "3Gi"}, want: `{"vcpu":1,"memoryMib":3200,"diskMb":2000}`},
-		{name: "custom fractional", requests: map[corev1.ResourceName]string{"cpu": "1500m", "memory": "4608Mi", "ephemeral-storage": "8000M"}, want: `{"vcpu":1.5,"memoryMib":4736,"diskMb":8000}`},
-		{name: "custom disk floor", requests: map[corev1.ResourceName]string{"cpu": "2", "memory": "8Gi", "ephemeral-storage": "500Mi"}, want: `{"vcpu":2,"memoryMib":8320,"diskMb":2000}`},
+		{name: "custom one vcpu", requests: map[corev1.ResourceName]string{"cpu": "1", "memory": "3Gi"}, want: `{"vcpu":1,"memoryMib":3456,"diskMb":2000}`},
+		{name: "custom fractional", requests: map[corev1.ResourceName]string{"cpu": "1500m", "memory": "4608Mi", "ephemeral-storage": "8000M"}, want: `{"vcpu":1.5,"memoryMib":4992,"diskMb":8000}`},
+		{name: "custom disk floor", requests: map[corev1.ResourceName]string{"cpu": "2", "memory": "8Gi", "ephemeral-storage": "500Mi"}, want: `{"vcpu":2,"memoryMib":8576,"diskMb":2000}`},
 		{name: "ratio violated", requests: map[corev1.ResourceName]string{"cpu": "2", "memory": "2Gi"}, wantErr: "below the custom instance minimum of 3072 MiB per vCPU (6144 MiB for 2 vCPU)"},
-		{name: "cpu without memory", requests: map[corev1.ResourceName]string{"cpu": "1"}, wantErr: "memory 128 MiB is below"},
+		{name: "cpu without memory", requests: map[corev1.ResourceName]string{"cpu": "1"}, wantErr: "memory 384 MiB is below"},
 		{name: "too much memory", requests: map[corev1.ResourceName]string{"cpu": "4", "memory": "16Gi"}, wantErr: "exceeds the custom instance maximum of 12288 MiB"},
 		{name: "too many vcpu", requests: map[corev1.ResourceName]string{"cpu": "5", "memory": "12Gi"}, wantErr: "exceeds the custom instance maximum of 4 vCPU"},
 		{name: "too much disk", requests: map[corev1.ResourceName]string{"cpu": "1", "memory": "3Gi", "ephemeral-storage": "30G"}, wantErr: "exceeds the custom instance maximum of 20000 MB"},
@@ -149,7 +150,7 @@ func TestValidateRejectsUnsupportedFields(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got[ImageAnnotation] != "cloudflare/debian-trixie" || got[InstanceAnnotation] != `{"vcpu":1,"memoryMib":3200,"diskMb":2000}` {
+	if got[ImageAnnotation] != "cloudflare/debian-trixie" || got[InstanceAnnotation] != `{"vcpu":1,"memoryMib":3456,"diskMb":2000}` {
 		t.Fatalf("annotations = %v", got)
 	}
 }
@@ -198,7 +199,7 @@ func TestPlaceBindsFitAndRejectsUnfit(t *testing.T) {
 	if bound == nil || bound.Name != "fit" || bound.Target.Name != NodeName {
 		t.Fatalf("binding = %+v", bound)
 	}
-	if bound.Annotations[InstanceAnnotation] != `{"vcpu":1.5,"memoryMib":4736,"diskMb":2000}` || bound.Annotations[ImageAnnotation] != "cloudflare/debian-trixie" {
+	if bound.Annotations[InstanceAnnotation] != `{"vcpu":1.5,"memoryMib":4992,"diskMb":2000}` || bound.Annotations[ImageAnnotation] != "cloudflare/debian-trixie" {
 		t.Fatalf("binding annotations = %v", bound.Annotations)
 	}
 
@@ -267,7 +268,7 @@ func TestValidateAcceptsComputeClass(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got[ImageAnnotation] != "cloudflare/debian-trixie" || got[InstanceAnnotation] != "lite" {
+	if got[ImageAnnotation] != "cloudflare/debian-trixie" || got[InstanceAnnotation] != "basic" {
 		t.Fatalf("annotations = %v", got)
 	}
 }
@@ -352,7 +353,7 @@ func TestInstanceForAddsContainerdAllowance(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if want := `{"vcpu":1,"memoryMib":3200,"diskMb":2000}`; got != want {
+	if want := `{"vcpu":1,"memoryMib":3456,"diskMb":2000}`; got != want {
 		t.Fatalf("got %s, want %s", got, want)
 	}
 }
