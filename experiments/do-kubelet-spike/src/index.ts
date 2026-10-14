@@ -1,7 +1,6 @@
 import { DurableObject, WorkerEntrypoint } from "cloudflare:workers";
 
 type Env = {
-  POD: DurableObjectNamespace<PodSandbox>;
   INTERCEPT: Fetcher;
 };
 
@@ -159,11 +158,6 @@ export class PodSandbox extends DurableObject<Env> {
 export class Intercept extends WorkerEntrypoint<Env> {
   async fetch(request: Request) {
     const url = new URL(request.url);
-    const target = url.searchParams.get("pod") ?? request.headers.get("x-target-pod");
-    if (target) {
-      const res = await this.env.POD.getByName(target).fetchPort(80, url.pathname);
-      return Response.json({ via: "intercept->pod", target, res });
-    }
     if (url.searchParams.has("passthrough")) {
       const res = await fetch(request);
       return new Response(`passthrough ${res.status} ${(await res.text()).slice(0, 80)}`);
@@ -172,11 +166,11 @@ export class Intercept extends WorkerEntrypoint<Env> {
   }
 }
 
-async function dispatch(env: Env, request: Request): Promise<unknown> {
+async function dispatch(pods: DurableObjectNamespace<PodSandbox>, request: Request): Promise<unknown> {
   const url = new URL(request.url);
-  const [, pods, id, action] = url.pathname.split("/");
-  if (pods !== "pods" || !id) return { usage: "/pods/:id/{start,status,inspect,images,fetch,exec,intercept,snapshot,signal,destroy}" };
-  const pod = env.POD.getByName(id);
+  const [, resource, id, action] = url.pathname.split("/");
+  if (resource !== "pods" || !id) return { usage: "/pods/:id/{start,status,inspect,images,fetch,exec,intercept,snapshot,signal,destroy}" };
+  const pod = pods.getByName(id);
   const body = request.method === "POST" ? await request.json<any>() : {};
   switch (action) {
     case "images":
@@ -214,11 +208,11 @@ async function dispatch(env: Env, request: Request): Promise<unknown> {
 }
 
 export default {
-  async fetch(request: Request, env: Env) {
+  async fetch(request: Request, env: Env, ctx: ExecutionContext) {
     if (request.headers.get("authorization") !== `Bearer ${(env as any).SPIKE_TOKEN}`) return new Response("unauthorized", { status: 401 });
     const t0 = Date.now();
     try {
-      return Response.json({ totalMs: Date.now() - t0, result: await dispatch(env, request) });
+      return Response.json({ totalMs: Date.now() - t0, result: await dispatch((ctx.exports as any).PodSandbox, request) });
     } catch (err) {
       return Response.json({ error: errorText(err), totalMs: Date.now() - t0 }, { status: 500 });
     }

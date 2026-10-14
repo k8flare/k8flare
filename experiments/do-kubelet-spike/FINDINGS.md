@@ -49,41 +49,43 @@ successful `getTcpPort(port).fetch()`, measured inside the DO.
 ## Step 0: containerd in a Durable Object container (2026-10-14)
 
 Tooling: cf 1.0.0-beta.12, `@cloudflare/config` 0.25.0, Docker through
-OrbStack. The proposed image pins containerd 2.1.4, runc 1.3.1 and crictl
-1.34.0, uses the native snapshotter, `SystemdCgroup = false` and
-`NoPivotRoot = true`, and requests exactly 1 vCPU / 4096 MiB / 8000 MB.
+OrbStack. The image pins containerd 2.1.4, runc 1.3.1 and crictl 1.34.0. The
+deployment used exactly 1 vCPU / 4096 MiB / 8000 MB and one outer container.
+The routes required a random bearer secret.
 
-The image built successfully with `cf build`. `cf dev` did not start the
-Durable Object container. It stopped before serving with this exact error:
+The first config used a same-Worker `bindings.durableObject` binding. Both
+`cf dev` and `cf deploy --dry-run` rejected it because cf emitted
+`script_name` and then treated the DO as external:
 
 ```
 The container k8flare-containerd-spike is referencing the durable object PodSandbox, which appears to be defined on the k8flare-containerd-spike Worker instead (via the 'script_name' field). You cannot configure a container on a Durable Object that is defined in another Worker.
 ```
 
-`CLOUDFLARE_ACCOUNT_ID=ed17c5c18eb6052e70234ec181709fba cf deploy
---dry-run` failed with the same error. The config uses
-`exports.durableObject({ storage: "sqlite", container: podRuntime })` and a
-same-worker `bindings.durableObject` reference; cf serializes that reference
-with `script_name`, then its container validator incorrectly treats the DO as
-belonging to another Worker. Consequently no real deployment or registry push
-occurred, and the approved deployment was not attempted because the required
-dry-run gate failed.
+Removing that binding and obtaining the namespace from
+`ctx.exports.PodSandbox` fixed it. `cf build` and `cf deploy --dry-run` then
+passed. `cf dev` reached `Ready on http://localhost:8787`, and a local start
+returned `startReturnedMs: 1` and `running: true`; durable-object containers do
+run locally. The real deployment was `k8flare-containerd-spike`, version
+`89efacbd-ce9b-48fd-899d-40e7581da5a7`.
 
 | Check | Result |
 |---|---|
-| (a) containerd + runc; snapshotter/cgroups/capabilities | Blocked before container start; native was configured, but no runtime measurement exists. |
-| (b) NODE-network `crictl runp` without CNI | Blocked. |
-| (c) tagged Docker Hub nginx pull and start-to-ready | Blocked. |
-| (d) nginx + busybox localhost communication | Blocked. |
-| (e) `getTcpPort(80).fetch` into nginx | Blocked. |
-| (f) inner-container egress interception | Blocked. |
-| (g) idle RSS and total memory | Blocked. |
-| (h) ten `crictl ps -o json` exec samples | Blocked. |
+| (a) containerd + runc | **Pass.** containerd 2.1.4 booted in 102.341 ms; runc 1.3.1; CRI v1 ready. cgroup v2 (`cgroup2fs`). Native snapshotter, `SystemdCgroup=false`, and `NoPivotRoot=true` ran both inner containers. A direct overlayfs mount also succeeded, so overlayfs is available, but it was not used as containerd's snapshotter. No capability error occurred. |
+| (b) NODE-network `crictl runp` without CNI | **Pass.** Sandbox `b1553b6a...` started in 765 ms with `namespace_options.network=2`. Exact warning: `cgroup_parent is not set. Use runtime-config to get the runtime cgroup driver`. `NetworkPluginNotReady` remained because `/etc/cni/net.d` was empty, but NODE networking did not require it. |
+| (c) tagged Docker Hub nginx pull and start-to-ready | **Pass.** `crictl pull docker.io/library/nginx:1.27` resolved to `sha256:1e5f3c5b...` in 10,164 ms. The measured start-to-confirmed-answer upper bound was 10,368 ms; the probe accidentally used absent outer-image `wget` and exhausted its 10-second loop before reading the already-successful sidecar result, so this is not a useful precise latency. |
+| (d) two containers over localhost | **Pass.** nginx `44e4c3ee...` and busybox `a550498c...` ran in sandbox `b1553b6a...`; busybox `wget -qO- http://localhost:80` logged the complete nginx welcome page. |
+| (e) `getTcpPort(80).fetch` | **Pass.** Returned HTTP 200 and the nginx welcome page through the DO. |
+| (f) inner-container egress interception | **Pass.** After `interceptAllOutboundHttp`, busybox requested `http://example.com/intercept-proof`; the interceptor returned `{"via":"intercept","method":"GET","url":"http://example.com/intercept-proof",...,"user-agent":"Wget"}`. The exec took 103 ms. |
+| (g) memory | containerd RSS was 57,984 KiB (`VmSize` 2,010,960 KiB). Outer `cloudchamber/memory.current` was 426,381,312 bytes with `memory.max` 4,294,967,296 bytes while nginx and busybox were running. Inner `k8s.io/memory.current` was 10,928,128 bytes. |
+| (h) ten `crictl ps -o json` exec samples | **Pass.** 23, 21, 22, 20, 22, 21, 22, 21, 22, 22 ms; mean 21.6 ms, median 22 ms, min 20 ms, max 23 ms. This does not justify an HTTP shim. |
 
-Cleanup required no remote mutation: the dry run failed before upload, so it
-created no Worker, container application or registry image. Only local
-`cloudflare-build/...` Docker build tags were created; cf removed the prior tag
-at the beginning of the subsequent build.
+Cleanup: `destroy()` returned `{"destroyed":true}`. The Worker, application
+`998f4f8b36ea47d689fc287153d7249f`, and image tag
+`cloudflare-build/72ce6a3970db/k8flare-containerd-spike-pod-runtime:1b4094bfe1b0`
+were deleted. Afterwards `cf workers list` reported `worker: absent`, while
+`cf containers applications list --name k8flare-containerd-spike` and
+`cf containers images list --filter k8flare-containerd-spike` each returned
+`[]`.
 
 ## Round 2: open questions from plans/pod-on-containers.md
 

@@ -12,7 +12,6 @@ const worker = defineWorker({
   entrypoint: "./src/index.ts",
   observability: { enabled: true },
   env: {
-    POD: bindings.durableObject({ worker: "k8flare-containerd-spike", exportName: "PodSandbox" }),
     INTERCEPT: bindings.worker({ worker: "k8flare-containerd-spike", exportName: "Intercept" }),
   },
   exports: {
