@@ -26,7 +26,7 @@ const podKubelet = defineContainer({
 	name: "PodKubelet",
 	schedulingPolicy: "durable-object",
 	images: {
-		httpd: { dockerfile: "./packages/control-plane-worker/images/httpd/Dockerfile" },
+		"pod-runtime": { dockerfile: "./packages/control-plane-worker/images/pod-runtime/Dockerfile" },
 	},
 });
 
