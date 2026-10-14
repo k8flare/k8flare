@@ -46,6 +46,45 @@ successful `getTcpPort(port).fetch()`, measured inside the DO.
 - Resource requests map to named instance types; custom sizes start at
   1 vCPU / 3 GiB.
 
+## Step 0: containerd in a Durable Object container (2026-10-14)
+
+Tooling: cf 1.0.0-beta.12, `@cloudflare/config` 0.25.0, Docker through
+OrbStack. The proposed image pins containerd 2.1.4, runc 1.3.1 and crictl
+1.34.0, uses the native snapshotter, `SystemdCgroup = false` and
+`NoPivotRoot = true`, and requests exactly 1 vCPU / 4096 MiB / 8000 MB.
+
+The image built successfully with `cf build`. `cf dev` did not start the
+Durable Object container. It stopped before serving with this exact error:
+
+```
+The container k8flare-containerd-spike is referencing the durable object PodSandbox, which appears to be defined on the k8flare-containerd-spike Worker instead (via the 'script_name' field). You cannot configure a container on a Durable Object that is defined in another Worker.
+```
+
+`CLOUDFLARE_ACCOUNT_ID=ed17c5c18eb6052e70234ec181709fba cf deploy
+--dry-run` failed with the same error. The config uses
+`exports.durableObject({ storage: "sqlite", container: podRuntime })` and a
+same-worker `bindings.durableObject` reference; cf serializes that reference
+with `script_name`, then its container validator incorrectly treats the DO as
+belonging to another Worker. Consequently no real deployment or registry push
+occurred, and the approved deployment was not attempted because the required
+dry-run gate failed.
+
+| Check | Result |
+|---|---|
+| (a) containerd + runc; snapshotter/cgroups/capabilities | Blocked before container start; native was configured, but no runtime measurement exists. |
+| (b) NODE-network `crictl runp` without CNI | Blocked. |
+| (c) tagged Docker Hub nginx pull and start-to-ready | Blocked. |
+| (d) nginx + busybox localhost communication | Blocked. |
+| (e) `getTcpPort(80).fetch` into nginx | Blocked. |
+| (f) inner-container egress interception | Blocked. |
+| (g) idle RSS and total memory | Blocked. |
+| (h) ten `crictl ps -o json` exec samples | Blocked. |
+
+Cleanup required no remote mutation: the dry run failed before upload, so it
+created no Worker, container application or registry image. Only local
+`cloudflare-build/...` Docker build tags were created; cf removed the prior tag
+at the beginning of the subsequent build.
+
 ## Round 2: open questions from plans/pod-on-containers.md
 
 Same account and tooling, redeployed 2026-09-30 ~14:45 UTC.

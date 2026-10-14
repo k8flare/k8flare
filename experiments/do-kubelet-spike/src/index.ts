@@ -59,11 +59,11 @@ export class PodSandbox extends DurableObject<Env> {
 
   async start(req: StartRequest) {
     const container = this.ctx.container!;
-    const image = req.imageName ? container.images[req.imageName] : req.image;
+    const image = req.imageName ? container.images[req.imageName] : req.image ?? container.images["pod-runtime"];
     const t0 = Date.now();
     this.exit = undefined;
     try {
-      const base = JSON.parse(JSON.stringify({ enableInternet: true, instance: req.instance, entrypoint: req.entrypoint, env: req.env, directorySnapshots: req.directorySnapshots }));
+      const base = JSON.parse(JSON.stringify({ enableInternet: true, instance: req.instance ?? { vcpu: 1, memoryMib: 4096, diskMb: 8000 }, entrypoint: req.entrypoint, env: req.env, directorySnapshots: req.directorySnapshots }));
       container.start(req.snapshotId ? { ...base, containerSnapshot: { id: req.snapshotId } } : { ...base, image: image! });
     } catch (err) {
       return { phase: "start", image, error: errorText(err), ms: Date.now() - t0 };

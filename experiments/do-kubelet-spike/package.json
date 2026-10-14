@@ -3,6 +3,7 @@
   "private": true,
   "type": "module",
   "devDependencies": {
+    "@cloudflare/config": "0.25.0",
     "@cloudflare/workers-types": "5.20260930.2",
     "typescript": "^5.9.0",
     "wrangler": "4.144.0"
