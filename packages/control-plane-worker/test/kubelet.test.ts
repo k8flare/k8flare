@@ -58,8 +58,10 @@ class FakeCRI {
     const fail = (stderr: string) => ({ exitCode: 1, stdout: "", stderr });
     if (argv[0] === "sh") {
       if (argv[3] === "write") {
-        this.files.set(argv[4], argv[5]);
-        this.calls.push(`write ${argv[4]}`);
+        const text = new TextDecoder().decode(Uint8Array.from(atob(argv[5]), (ch) => ch.charCodeAt(0)));
+        const append = argv[2].includes(">>");
+        this.files.set(argv[4], append ? (this.files.get(argv[4]) ?? "") + text : text);
+        if (!append) this.calls.push(`write ${argv[4]}`);
       } else {
         this.calls.push(`volume ${argv[4]}`);
       }
@@ -741,15 +743,23 @@ test("a capacity failure retries on an alarm with backoff after a Warning Event"
   assert.equal(h.cri.sandboxes, 2);
 });
 
-test("when the runtime container exits unexpectedly the sandbox is rebuilt and the containers restart", async () => {
+test("when the runtime container exits unexpectedly the sandbox is rebuilt after a backoff and the containers restart", async () => {
   const h = await harness(makePod());
   await h.reconcile();
   await h.exit(new Error("container exited with code 1"));
+  assert.equal(h.container.starts.length, 1);
+  assert.equal(latest(h.api.events).reason, "FailedCreatePodSandBox");
+  assert.equal(appStatus(h).state.waiting?.reason, "ContainerStatusUnknown");
+  assert.ok(h.storage.alarm !== null && h.storage.alarm > Date.now() + 4_000);
+  await h.tick(6_000);
+  await h.tick(0);
   assert.equal(h.container.starts.length, 2);
   assert.equal(h.cri.sandboxes, 2);
   assert.equal(appStatus(h).restartCount, 1);
   assert.equal(appStatus(h).lastState.terminated?.reason, "ContainerStatusUnknown");
   assert.equal(latest(h.api.statuses)!.phase, "Running");
+  await h.exit(new Error("container exited with code 1"));
+  assert.ok(h.storage.alarm !== null && h.storage.alarm > Date.now() + 4_000);
 });
 
 test("a container whose start fails is removed and created again on the next try", async () => {

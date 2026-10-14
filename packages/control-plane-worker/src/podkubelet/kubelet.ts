@@ -536,16 +536,11 @@ export class PodKubelet extends DurableObject<Env> {
     delete this.state.alarms.keepalive;
     if (this.state.phase === "terminating" || this.state.phase === "finished") return;
     await this.chain;
-    if (message && !/exit/i.test(message) && platformFailure.test(message)) {
-      this.resetRuntime("ContainerStatusUnknown", message);
-      if (pod) await this.failStart(pod, "CreateContainerError", message, classifyStartFailure(message) === "transient");
-      return;
-    }
     this.log(`runtime exited: ${message || "no error"}`);
-    this.resetRuntime("ContainerStatusUnknown", message || "the pod runtime container exited");
-    this.state.phase = "idle";
-    await this.save();
-    if (pod) await this.advance();
+    const reason = message || "the pod runtime container exited";
+    const platform = message !== "" && !/exit/i.test(message) && platformFailure.test(message);
+    this.resetRuntime("ContainerStatusUnknown", reason);
+    if (pod) await this.failStart(pod, platform ? "CreateContainerError" : "ContainerStatusUnknown", reason, !platform || classifyStartFailure(message) === "transient");
   }
 
   private resetRuntime(reason: string, message: string): void {

@@ -1,6 +1,7 @@
 import { CONTAINERS_CA_DIR, type Pod, type PodContainer } from "./spec.ts";
 
 const NAMESPACE_MODE_NODE = 2;
+const WRITE_CHUNK_CHARS = 64 * 1024;
 
 export const POD_LOG_ROOT = "/var/log/pods";
 export const POD_VOLUME_ROOT = "/var/lib/k8flare/pods";
@@ -112,6 +113,12 @@ export interface ExecResult {
 
 export type RunCommand = (argv: string[]) => Promise<ExecResult>;
 
+function toBase64(bytes: Uint8Array): string {
+  let binary = "";
+  for (let i = 0; i < bytes.length; i += 8192) binary += String.fromCharCode(...bytes.subarray(i, i + 8192));
+  return btoa(binary);
+}
+
 export class CrictlError extends Error {
   readonly exitCode: number;
   readonly stderr: string;
@@ -155,8 +162,15 @@ export class Crictl {
   }
 
   async writeFile(path: string, content: string): Promise<void> {
-    const result = await this.run(["sh", "-c", 'umask 077; mkdir -p "$(dirname "$1")" && printf %s "$2" > "$1"', "write", path, content]);
-    if (result.exitCode !== 0) throw new Error(`writing ${path} failed: ${result.stderr.trim()}`);
+    const encoded = toBase64(new TextEncoder().encode(content));
+    for (let offset = 0; offset === 0 || offset < encoded.length; offset += WRITE_CHUNK_CHARS) {
+      const append = offset > 0;
+      const script = append
+        ? 'printf %s "$2" | base64 -d >> "$1"'
+        : 'umask 077; mkdir -p "$(dirname "$1")" && printf %s "$2" | base64 -d > "$1"';
+      const result = await this.run(["sh", "-c", script, "write", path, encoded.slice(offset, offset + WRITE_CHUNK_CHARS)]);
+      if (result.exitCode !== 0) throw new Error(`writing ${path} failed: ${result.stderr.trim()}`);
+    }
   }
 
   async makeVolume(path: string): Promise<void> {
