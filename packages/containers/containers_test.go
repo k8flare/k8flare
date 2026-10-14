@@ -36,12 +36,11 @@ func TestInstanceFor(t *testing.T) {
 		want     string
 		wantErr  string
 	}{
-		{name: "nothing requested", want: "basic"},
-		{name: "tiny", requests: map[corev1.ResourceName]string{"cpu": "50m", "memory": "128Mi"}, want: "basic"},
-		{name: "quarter cpu", requests: map[corev1.ResourceName]string{"cpu": "250m", "memory": "512Mi"}, want: "basic"},
-		{name: "allowance pushes past basic", requests: map[corev1.ResourceName]string{"cpu": "250m", "memory": "1Gi"}, want: "standard-1"},
-		{name: "allowance fills basic exactly", requests: map[corev1.ResourceName]string{"memory": "640Mi"}, want: "basic"},
-		{name: "allowance pushes past basic by one", requests: map[corev1.ResourceName]string{"memory": "641Mi"}, want: "standard-1"},
+		{name: "nothing requested", want: "standard-1"},
+		{name: "tiny", requests: map[corev1.ResourceName]string{"cpu": "50m", "memory": "128Mi"}, want: "standard-1"},
+		{name: "quarter cpu", requests: map[corev1.ResourceName]string{"cpu": "250m", "memory": "512Mi"}, want: "standard-1"},
+		{name: "allowance fills standard-1 exactly", requests: map[corev1.ResourceName]string{"memory": "3712Mi"}, want: "standard-1"},
+		{name: "allowance pushes past standard-1 by one", requests: map[corev1.ResourceName]string{"memory": "3713Mi"}, wantErr: "largest named instance standard-1"},
 		{name: "limit wins", requests: map[corev1.ResourceName]string{"cpu": "50m"}, limits: map[corev1.ResourceName]string{"memory": "3Gi"}, want: "standard-1"},
 		{name: "half cpu with big disk", requests: map[corev1.ResourceName]string{"cpu": "500m", "memory": "1Gi", "ephemeral-storage": "5G"}, want: "standard-1"},
 		{name: "below 1 vcpu but too much memory", requests: map[corev1.ResourceName]string{"cpu": "500m", "memory": "6Gi"}, wantErr: "largest named instance standard-1"},
@@ -263,7 +262,7 @@ func TestValidateAcceptsComputeClass(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got[InstanceAnnotation] != "basic" {
+	if got[InstanceAnnotation] != "standard-1" {
 		t.Fatalf("annotations = %v", got)
 	}
 }

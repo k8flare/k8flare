@@ -33,7 +33,6 @@ type namedInstance struct {
 }
 
 var namedInstances = []namedInstance{
-	{name: "basic", cpu: resource.MustParse("250m"), memory: resource.MustParse("1Gi"), disk: resource.MustParse("4000M")},
 	{name: "standard-1", cpu: resource.MustParse("500m"), memory: resource.MustParse("4Gi"), disk: resource.MustParse("8000M")},
 }
 

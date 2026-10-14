@@ -99,7 +99,7 @@ func TestContainersPlacementBindsDockerHubPodWithSidecarAndVolume(t *testing.T) 
 	if binding == nil || binding.Name != "web" || binding.Target.Name != containers.NodeName {
 		t.Fatalf("binding = %+v", binding)
 	}
-	if binding.Annotations[containers.InstanceAnnotation] != "basic" {
+	if binding.Annotations[containers.InstanceAnnotation] != "standard-1" {
 		t.Fatalf("annotations = %v", binding.Annotations)
 	}
 	if _, ok := binding.Annotations["containers.k8flare.com/image"]; ok {
