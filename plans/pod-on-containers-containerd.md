@@ -158,3 +158,136 @@ before it runs and deleted afterwards.
   pull-through cache is out of scope for this version.
 - Start latency: container start (about 0.6 s measured) plus containerd
   start plus the image pull. Step 0 measures it.
+
+## Progress: step 3 (PodKubelet drives CRI, 2026-10-14)
+
+Code: `packages/control-plane-worker/src/podkubelet/` (`cri.ts` new: pure CRI
+config builders and the `crictl` wrapper; `spec.ts`: types, `planFor`,
+pull policy and pull credentials, per-container `buildPodStatus`;
+`kubelet.ts`: the DO), image `packages/control-plane-worker/images/pod-runtime`,
+declared in `cloudflare.config.ts` under the `PodKubelet` container as
+`images: { "pod-runtime": ... }` (the v1 `httpd` image is gone). Tests:
+`test/kubelet.test.ts` (an in-memory CRI behind `container.exec`) and
+`test/podkubelet.test.ts`.
+
+- **Flow.** `reconcile()` only reads the Pod and arms an immediate alarm;
+  the work (start the runtime container with the `instance` annotation,
+  wait for `crictl version`, create the sandbox with `NamespaceOption.network:
+  NODE` and the log directory, pull, create/start per `planFor`) runs in the
+  alarm handler, serialised by a promise chain. Reason: image pulls take
+  tens of seconds and the wake path awaits `reconcile()` with
+  `maxConcurrency` 1, so a long reconcile would stall every other Pod.
+- **Sandbox failures** (runtime exit, `runp`, containerd not ready within
+  60 s) back off 5 s doubling to 5 min under `startRetry`, as capacity
+  errors did in v1; a platform validation error reported by `monitor()`
+  (`Invalid custom instance`, ...) is still terminal.
+- **Ordering and restarts.** Init containers run one at a time. A failing
+  init container is restarted on its own (immediately the first time, then
+  CrashLoopBackOff 10 s doubling to 5 min, `planRestart`), the finished
+  ones stay finished; this is upstream's behaviour and differs from the
+  plan's "restart sequence" wording. Only a lost sandbox (the runtime
+  container exits) re-runs all init containers. `restartPolicy: Never`
+  with a failed init container fails the Pod. Sidecars wait for `running`
+  plus their startup probe. Apps are created together after the last
+  phase; each restarts under the Pod's policy with its own backoff.
+  Container attempts are numbered by `restartCount`, and attempt n-2 is
+  removed after restart n.
+- **Pulls** happen when a container is first created, per container, with
+  the kubelet's default policy (`Always` for no tag or `:latest`,
+  otherwise `IfNotPresent`); `ErrImagePull` then `ImagePullBackOff`
+  (10 s doubling) and `ErrImageNeverPull` are reported. Restarts do not
+  pull again, even for `Always`. `imagePullSecrets` are read from
+  `.dockerconfigjson`; the entry matching the image's registry host
+  (Docker Hub aliases included) is passed as `crictl pull --auth <base64>`
+  (not `--creds`, which would show in `ps` inside the container).
+- **Status.** `containerStatuses`, `initContainerStatuses` (state,
+  lastState, restartCount, `containerd://` IDs, `imageID` from the first
+  repo digest), `Initialized` False with the incomplete list while init
+  runs, phase per kubelet rules. Polling is folded into the `keepalive`
+  alarm: 2 s while a plan phase or a restart is pending, 5 s once steady
+  (`STATUS_POLL_INTERVAL_MS`), and `setInactivityTimeout` is renewed every
+  60 s (`KEEPALIVE_INTERVAL_MS`). Probes are per container
+  (`probe:<name>:<kind>` alarms); exec probes use `crictl exec`, HTTP/TCP
+  probes use `getTcpPort` since the sandbox shares the outer network. A
+  liveness/startup failure runs `crictl stop` and the restart follows
+  the normal path.
+- **Deletion.** `crictl stop --timeout <remaining grace>`: apps in
+  parallel, then sidecars one by one in reverse, then `stopp`/`rmp`, then
+  `destroy()`; the `terminate` alarm restarts the sequence if the DO was
+  evicted. The v1 `kill` alarm is gone because `crictl stop` escalates to
+  SIGKILL itself. When all apps have ended and will not restart (Never/
+  OnFailure), the same stop plan runs for the sidecars and the runtime
+  container is destroyed.
+- **Removed from the DO:** `IMAGE_ANNOTATION`/`parseImageRef`,
+  `composeEntrypoint`/`imageEnv` (CRI applies the image's ENTRYPOINT/CMD;
+  `command`/`args` are passed separately after `$(VAR)` expansion), the
+  `declaredImages` import. `images.generated.ts`, `genimages.mjs`,
+  `CONTAINERS_IMAGES` are untouched (step 7); `make gen` would now
+  `docker build` the pod-runtime image to record metadata nobody reads.
+- **Mounts.** The inner containers get `/etc/cloudflare/certs` read-only
+  (the interception CA only exists in the runtime container, and
+  `SSL_CERT_FILE` points at it). `emptyDir` is a host directory
+  `/var/lib/k8flare/pods/<uid>/volumes/<name>` (0777) bind-mounted into
+  each container; any other volume kind named by a `volumeMount` fails
+  that container with `CreateContainerConfigError` until step 4.
+- **`kubectl exec`** now runs `crictl exec [-i] [-t] <id>` in the first app
+  container. TODO (steps 5-6): `-c <container>` and `--container` default
+  annotation are not threaded from `streams.ts` into `PodKubelet.exec`;
+  `attach`, `logs`, `port-forward` rewiring and the `ATTACH_UNAVAILABLE` /
+  logs refusals are still the v1 ones.
+- **Image changes.** The spike's `snapshotter = "native"` under
+  `...cri.v1.runtime.containerd` is an unknown key and was ignored
+  (containerd logs "Ignoring unknown key in TOML"), so the spike ran with
+  overlayfs. The entrypoint now probes whether an overlay mount works on
+  `/var/lib/containerd` and writes `config.toml` from `config.toml.in`
+  with `overlayfs` or `native` (under `cri.v1.images` plus
+  `transfer.v1.local.unpack_config`, without which pulls fail with "no
+  unpack platforms defined"). The sandbox config has no `hostname` (runc
+  refuses it without a private UTS namespace, which NODE mode shares).
+  `NoNewKeyring = true` is set. The entrypoint also `exec`s containerd so
+  `monitor()` sees it die. When `/sys/fs/cgroup` is mounted read-only (local
+  Docker) it remounts rw and moves processes into `init`, as docker-in-
+  docker does; nothing changes where it is already rw. The platform has
+  not seen these image changes yet.
+
+### Checks run
+
+`pnpm exec cf workers types`, `pnpm exec tsc --noEmit`, the Unit
+workflow's command in `packages/control-plane-worker` (99 tests), `cf
+build`, `CLOUDFLARE_ACCOUNT_ID=... cf deploy --dry-run` all pass.
+
+### Local `cf dev` (2026-10-14, Apple silicon, OrbStack)
+
+`make wasm` was needed first (the checked-in `assets/wasm` predated steps
+1-2: the scheduler wasm still said "initContainers are not supported").
+`cf dev --mode dev --port 18787` starts the PodKubelet container locally
+(the runtime image builds, `exec` works, containerd comes up with the
+`native` snapshotter, `crictl pull` of the pause image succeeds). A Pod
+with an nginx:1.27 app and a busybox native sidecar was bound, got a Pod
+IP and reported `ContainerCreating`/`CreateContainerError` with backoff,
+but **never reached Running**: `crictl runp` fails in runc with
+`unable to start container process: can't get final child's PID from pipe:
+EOF`; run by hand, runc dies in container init with `operation not
+permitted` after the keyring and cgroup problems above were worked
+around. The runtime container is linux/amd64 on an arm64 host (Rosetta),
+under Docker's default seccomp profile (strace output is undecodable);
+that is the only difference found from the platform, where the spike
+ran inner containers. So the sandbox, pull and start paths above `runp`
+are exercised locally, everything from `runp` on is checked only by the
+unit tests until a deployment.
+
+Found while driving it (not changed here):
+
+- The placement pass cannot create the virtual Node: `scheduler:
+  containers placement failed: nodes is forbidden: User
+  "system:kube-scheduler" cannot create resource "nodes"`. The scheduler
+  component identity is the stock kube-scheduler role. Locally the Node
+  was created by hand with the admin token.
+- `containers.k8flare.com/instance: basic` (what a 250m/1Gi Pod gets) is
+  rejected by the local runtime with `Invalid container instance type.`;
+  the Workers types list only `lite | standard-1..4` or a custom shape.
+  Needs a check on the platform; Pods asking cpu 1 / memory 4Gi get a
+  custom shape and are accepted.
+- DaemonSet Pods (`k8flare-node-proxy`) are bound to the virtual Node by
+  the DaemonSet controller and picked up by the PodKubelet, which tries to
+  run them (hostNetwork/hostPath) in containerd.
